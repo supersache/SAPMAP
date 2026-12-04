@@ -45,14 +45,47 @@ python3 sapmap.py --pure-rfc          # launch the GUI on the recommended pure-P
 RFC backend, no SAP NW RFC SDK download required. The native SDK remains supported as an
 alternative. See the wiki for the SDK path, Docker, read-only mode, and CLI options.
 
+## Scoping — the lock guardrail
+
+SAPMAP ships a **host-scoped lock guardrail** (issue #85) so that an engagement
+can carve out-of-scope hosts, Cloud Connectors and BTP subaccounts *before*
+discovery runs, and keep them out of every subsequent automated contact.  A
+locked entity stays fully visible on the map — its topology, prior cached
+findings and trust-graph position all render normally — but every active
+operation (scan, probe, RFC, vuln check, exploitation, propagation) refuses to
+touch it with a `423 Locked`.  Unlocking requires a recorded reason, and every
+lift ends up in an audit log that the engagement report surfaces verbatim.
+
+- **Manual locks** — right-click any SAP node / SCC / BTP subaccount on the
+  map → **🔒 Lock**.  Enter a reason to unlock.
+- **Auto-lock whitelist** — pre-register IP / CIDR / hostname / domain
+  patterns (e.g. `ec2.amazonaws.com`, `192.168.9.0/24`).  Any matching host
+  discovered later is auto-locked and the pre-scan filter refuses to even
+  open a socket against it.  Rules can be scoped to the current engagement
+  (default) or marked **permanent** — persisted to
+  `states/.sapmap_lock_whitelist.json` and auto-loaded on every launch,
+  so an operator's standing out-of-scope list survives leaving the
+  application.
+- **Scripted scenarios** — `lock_host`, `unlock_host`, `lock_scc`, `unlock_scc`,
+  `lock_btp_subaccount`, `unlock_btp_subaccount`, `lock_whitelist_add` and
+  `lock_whitelist_remove` are first-class actions.
+- **MCP server** — `list_locked`, `lock_host`, `unlock_host`, `lock_scc_host`,
+  `unlock_scc_host`, `lock_btp_subaccount`, `unlock_btp_subaccount` and
+  `lock_whitelist` are exposed as tools.
+
+The guardrail is explained in detail in the SAPMAP wiki
+([Lock guardrail](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Lock-Guardrail)).
+
 ## Documentation
 
 Full documentation lives in the **[SAPMAP Wiki](https://github.com/SecuritySilverbacks/SAPMAP/wiki)**:
 
 - [Installation](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Installation) · [Launch & CLI Options](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Launch-and-CLI-Options) · [Pure-Python RFC Backend](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Pure-Python-RFC-Backend)
-- [Web GUI](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Web-GUI) · [Kill-Chain Player](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Kill-Chain-Player) · [Blast Radius](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Blast-Radius) · [Defense-in-Depth Rings](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Defense-in-Depth-Rings) · [Scanning](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Scanning) · [Read-Only Mode](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Read-Only-Mode) · [Configuration](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Configuration)
+- [Web GUI](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Web-GUI) · [Kill-Chain Player](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Kill-Chain-Player) · [Blast Radius](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Blast-Radius) · [Defense-in-Depth Rings](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Defense-in-Depth-Rings) · [Scanning](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Scanning) · [Lock Guardrail](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Lock-Guardrail) · [Read-Only Mode](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Read-Only-Mode) · [Configuration](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Configuration)
+- **Map visualisations** — replay an attack path hop-by-hop with the **Kill-Chain Player**, flood the reachable set from any foothold with **Blast Radius** (and its inverse "who can reach my crown jewel" exposure cone), and arrange the landscape in concentric **Defense-in-Depth Rings** by exploit distance so one glance shows whether production is 1 hop from the edge or 5.  Nodes are labelled with their derived SAP instance role (ASCS / SCS / ERS / PAS / AAS / …) and every open port is named from a canonical SAP port scheme on hover
 - [Capabilities](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Discovery-and-Enumeration) — discovery, exploitation, [AutoPwn](https://github.com/SecuritySilverbacks/SAPMAP/wiki/AutoPwn), LPE, lateral movement, BTP/SCC, evasion, and more
-- [SNC Support](https://github.com/SecuritySilverbacks/SAPMAP/wiki/SNC-Support) — operator posture for RFC-over-SNC, plus the looted-PSE client identity (a PSE pulled off a pwned box used as the SNC client identity for every system that trusts it; auto-populates on forge; saprfclib 0.2.0 native path for RSA, CommonCryptoLib for EC).  SAPMAP classifies every scanned target with an 8-value [SNC posture](https://github.com/SecuritySilverbacks/SAPMAP/wiki/SNC-Posture) verdict (`none` / `optional` / `enforced_no_creds` / `enforced_handshake_failed` / `enforced_logon_failed` / `reachable_auth` / `no_sap_signal`) instead of leaving SNC-only systems as "dead" (issue #167)
+- **SAP(Host)Control / Host Agent** — the host-level management service (SAPHostControl, TCP 1128/1129) is modelled as its own first-class map entity rather than a port riding a co-located SAP system, so its OS-shell-as-`sapadm` capability, version / CVE exposure and host-lock state are attributed to the host service itself.  A Host Agent that confers OS-exec owns every co-located SAP instance, so it participates in trust-chain / blast-radius analysis, the engagement report and the ATT&CK coverage map, and can be quarantined with the host-scoped lock guardrail (issue #91)
+- [SNC Support](https://github.com/SecuritySilverbacks/SAPMAP/wiki/SNC-Support) — operator posture for RFC-over-SNC, plus the looted-PSE client identity (a PSE pulled off a pwned box used as the SNC client identity for every system that trusts it; auto-populates on forge; saprfclib 0.2.0 native path for RSA, CommonCryptoLib for EC).  SAPMAP classifies every scanned target with an 8-value [SNC posture](https://github.com/SecuritySilverbacks/SAPMAP/wiki/SNC-Posture) verdict — the seven classified states (`none` / `optional` / `enforced_no_creds` / `enforced_handshake_failed` / `enforced_logon_failed` / `reachable_auth` / `no_sap_signal`) plus an unclassified state — instead of leaving SNC-only systems as "dead" (issue #167)
 - [Scripted Scenarios](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Scripted-Scenarios) · [MCP Server](https://github.com/SecuritySilverbacks/SAPMAP/wiki/MCP-Server)
 - [Detection & Defense](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Detection-and-Defense) (blue team) · [Architecture](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Architecture) · [Testing](https://github.com/SecuritySilverbacks/SAPMAP/wiki/Testing)
 

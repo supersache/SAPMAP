@@ -111,6 +111,61 @@ def _esc(s) -> str:
             .replace("`", ""))
 
 
+def _instance_role_counts(state: SAPMAPState) -> dict:
+    """Aggregate per-instance SAP role counts across the landscape (#248).
+
+    Returns {"ASCS": n, "PAS": n, ...} skipping zero counts.  Reads each
+    node's derived InstanceInfo.instance_type, which to_dict refreshes via
+    SAPNode.recompute_instance_roles so the counts are always current.
+    """
+    counts = {}
+    for n in state.nodes.values():
+        # SAProuter relays carry no application instances / roles (#248).
+        if "SAPROUTER" in (n.system_type or "").upper():
+            continue
+        for inst in (n.instances or []):
+            role = (getattr(inst, "instance_type", "") or "").strip()
+            if not role:
+                continue
+            counts[role] = counts.get(role, 0) + 1
+    return counts
+
+
+_ROLE_ORDER = ("ASCS", "SCS", "ERS", "PAS", "AAS", "J", "G", "W", "HDB", "SMDA")
+
+
+def _node_instance_roles(node) -> str:
+    """Distinct SAP instance roles on ONE node (#248), e.g. 'ASCS · PAS', so
+    the inventory shows which host carries ASCS vs PAS vs AAS rather than only
+    a landscape rollup.  SAProuter relays carry no roles.  '' when none."""
+    if "SAPROUTER" in (getattr(node, "system_type", "") or "").upper():
+        return ""
+    seen = []
+    for inst in (getattr(node, "instances", None) or []):
+        r = (getattr(inst, "instance_type", "") or "").strip()
+        if r and r not in seen:
+            seen.append(r)
+    ordered = ([r for r in _ROLE_ORDER if r in seen]
+               + sorted(set(seen) - set(_ROLE_ORDER)))
+    return " · ".join(ordered)
+
+
+def _format_role_counts(counts: dict) -> str:
+    """Render role counts as a sorted summary string: 'ASCS 2 · PAS 3 · AAS 1'.
+
+    Ordered by a landscape-sensible priority (central services first, then
+    app servers, then specialty roles), falling back to alphabetic.
+    """
+    if not counts:
+        return ""
+    _order = _ROLE_ORDER
+    seen = set(counts)
+    parts = [f"{r} {counts[r]}" for r in _order if r in counts]
+    for r in sorted(seen - set(_order)):
+        parts.append(f"{r} {counts[r]}")
+    return " · ".join(parts)
+
+
 def _executive_summary(state: SAPMAPState) -> list:
     """Top-of-report headline numbers — what to read in 30 seconds."""
     nodes = list(state.nodes.values())
@@ -164,6 +219,19 @@ def _executive_summary(state: SAPMAPState) -> list:
     out.extend(_stat_table([
         ("Total SAP nodes discovered",
          f"{len(nodes)} ({abap} ABAP, {java} Java, {routers} SAProuter)"),
+        # Landscape shape in SAP vocabulary — ASCS / PAS / AAS / SCS / ERS /
+        # J / G / W / HDB counts (#248).  Shown only when at least one role
+        # was derivable so legacy / empty states aren't padded.
+        *([("SAP instance roles",
+            _format_role_counts(_instance_role_counts(state)))]
+          if _instance_role_counts(state) else []),
+        # SNC-enforced count — HTML/MD parity (the HTML KPI card had it, the
+        # Markdown summary did not).  Shown only when at least one system is
+        # SNC-enforced so clean/empty landscapes aren't padded.
+        *([("SNC-enforced systems",
+            f"{_count_snc_enforced(state)} (RFC-over-SNC — need a looted "
+            f"PSE or operator SNC posture to reach them)")]
+          if _count_snc_enforced(state) else []),
         ("SAP Cloud Connectors",
          f"{scc_count} ({scc_pwned} with cracked admin)" if scc_count else "0"),
         ("BTP subaccounts",
@@ -832,8 +900,10 @@ def _per_system_table(state: SAPMAPState) -> list:
         prd = "✓" if n.is_production else ""
         posture = getattr(n, "snc_posture", "")
         posture_label = _SNC_POSTURE_LABEL.get(posture, posture or "—")
+        roles = _node_instance_roles(n)
+        type_cell = _esc(n.system_type) + (f" ({_esc(roles)})" if roles else "")
         out.append(
-            f"| {sid} | {_esc(n.system_type)} | {_esc(n.os_type)} | "
+            f"| {sid} | {type_cell} | {_esc(n.os_type)} | "
             f"{_esc(n.db_type)} | {_esc(n.hostname or n.ip)} | "
             f"{_esc(posture_label)} | "
             f"{pwned} | {prd} | {crit_count} | {rfc_creds} |"
@@ -1484,6 +1554,182 @@ def _cert_auth_destinations_section(state: SAPMAPState) -> list:
             f"`{_esc(pse)}` | {_esc(tgt) if tgt else '—'} | "
             f"{'☁️' if is_btp else '—'} |")
     out.append("")
+    return out
+
+
+def _lock_section(state: SAPMAPState) -> list:
+    """Issue #85 host-lock guardrail — a scoping / methodology section.
+
+    Lists every host, SCC, Host Agent and BTP subaccount that was
+    quarantined for this engagement: the reason, when it was locked,
+    by whom, and whether the lock was recorded by the operator or
+    produced by an auto-lock whitelist rule.  Appends the unlock
+    audit log so a reviewer can see every time a lock was lifted and
+    why.  Returns ``[]`` when nothing was locked — the section is
+    omitted rather than printing an empty block.
+
+    The lock state stays visible in the map, diff and per-system
+    table; this section explains **why** the live tool-contact numbers
+    for those entries read zero.
+    """
+    locked_hosts = list(getattr(state, "locked_hosts", []) or [])
+    locked_btp = list(getattr(state, "locked_btp_subaccounts", []) or [])
+    whitelist = list(getattr(state, "lock_whitelist", []) or [])
+    unlock_log = list(getattr(state, "unlock_log", []) or [])
+    # Render ONLY when an actual scoping decision was made — a locked host /
+    # BTP, or a recorded unlock.  The whitelist alone (which has a default
+    # seed for cloud-provider noise) is not a scoping ACTION for this
+    # engagement, so an empty state with just the seeded whitelist omits the
+    # section rather than printing a near-empty block.
+    if not (locked_hosts or locked_btp or unlock_log):
+        return []
+
+    out = ["## Scoping & the host-lock guardrail", ""]
+    out.append(
+        "SAPMAP's lock guardrail (issue #85) marks a host (or a BTP "
+        "subaccount) as *out of scope* for this engagement.  A locked "
+        "entity stays fully visible on the map — its topology, prior "
+        "cached findings and trust-graph position all show normally — "
+        "but every active operation (scan, probe, RFC, vuln check, "
+        "exploitation, propagation) refuses to touch it with a `423 "
+        "Locked` response.  **Zero contact numbers on a locked entity "
+        "reflect this scoping choice, not the host's actual risk "
+        "posture.**  Lifting a lock requires a recorded reason — the "
+        "audit log at the bottom of this section captures every unlock "
+        "the engagement team recorded.")
+    out.append("")
+
+    # Per sapmap_lock.lock_host (locked_hosts) and lock_btp_subaccount
+    # (locked_btp_subaccounts), records carry ``locked_by`` + ``locked_at``
+    # (NOT ``by``/``at``) and an ``auto`` bool (NOT ``source``); auto-lock
+    # entries also carry the matched ``whitelist_pattern``.  unlock_log is
+    # the only store that uses ``by``/``at`` — intentional, since those
+    # records are built by ``unlock_host`` with the shorter spelling.
+
+    def _row(r: dict) -> str:
+        host = (r.get("host") or "").strip() or "—"
+        reason = (r.get("reason") or "").strip()
+        patt = (r.get("whitelist_pattern") or "").strip()
+        is_auto = bool(r.get("auto"))
+        if is_auto and patt and patt not in reason:
+            reason = (f"{reason} (whitelist: {patt})"
+                      if reason else f"whitelist match: {patt}")
+        by = (r.get("locked_by") or "").strip() or "—"
+        at = (r.get("locked_at") or "").strip() or "—"
+        src_cell = "auto-lock" if is_auto else "manual"
+        return (f"| `{_esc(host)}` | {_esc(src_cell)} | "
+                f"{_esc(reason or '—')} | {_esc(by)} | {_esc(at)} |")
+
+    if locked_hosts:
+        out.append("### Locked hosts")
+        out.append("")
+        out.append(
+            "Every co-located SAP node, Host Agent or Cloud Connector "
+            "sharing one of these hosts is covered by the same record "
+            "(host-scoped, not per-SID).  Auto-lock entries carry the "
+            "matching whitelist pattern inside the reason.")
+        out.append("")
+        out.append("| Host | Source | Reason | By | Locked at |")
+        out.append("| --- | --- | --- | --- | --- |")
+        for r in locked_hosts:
+            if isinstance(r, dict):
+                out.append(_row(r))
+        out.append("")
+
+    if locked_btp:
+        out.append("### Locked BTP subaccounts")
+        out.append("")
+        out.append(
+            "BTP subaccounts have no host, so they lock by UUID.  The "
+            "whitelist does not apply to subaccounts (nothing to match "
+            "on) — these are manual-lock only.  Region-wide discovery "
+            "(`/api/btp/enumerate`) stays open; the quarantine is "
+            "per-subaccount, not per-region.")
+        out.append("")
+        out.append("| Subaccount UUID | Reason | By | Locked at |")
+        out.append("| --- | --- | --- | --- |")
+        for r in locked_btp:
+            if not isinstance(r, dict):
+                continue
+            uuid = (r.get("uuid") or "").strip() or "—"
+            reason = (r.get("reason") or "").strip() or "—"
+            by = (r.get("locked_by") or "").strip() or "—"
+            at = (r.get("locked_at") or "").strip() or "—"
+            out.append(f"| `{_esc(uuid)}` | {_esc(reason)} | "
+                       f"{_esc(by)} | {_esc(at)} |")
+        out.append("")
+
+    # Issue #85 follow-up: the whitelist is the UNION of per-engagement
+    # rules and the operator's persistent global whitelist dotfile.  The
+    # engagement report must show ONLY the engagement-scoped rules —
+    # leaking an operator's private global config (home-lab names, internal
+    # corp CIDRs) into a deliverable the customer reads would be an
+    # information disclosure.  A one-line note acknowledges that a global
+    # layer exists (so a reviewer isn't surprised by auto-lock activity on
+    # a host that doesn't appear here) without naming its patterns.
+    global_meta = {str(p).strip().lower() for p
+                   in (getattr(state, "global_lock_whitelist_patterns", None)
+                       or set())}
+    engagement_patterns = [p for p in whitelist
+                           if str(p).strip().lower() not in global_meta]
+    if engagement_patterns:
+        out.append("### Auto-lock whitelist rules")
+        out.append("")
+        out.append(
+            "Patterns the operator pre-registered so that any matching "
+            "host discovered during the engagement is auto-locked and "
+            "skipped by the pre-scan filter — the quickest way to carve "
+            "out an entire subnet or cloud-provider range.  Each pattern "
+            "is an IP, CIDR, hostname or domain suffix.")
+        if global_meta:
+            out.append("")
+            out.append(
+                "> An additional **persistent global whitelist** was also "
+                "in effect during this engagement (from "
+                "`states/.sapmap_lock_whitelist.json` on the operator "
+                "workstation).  Its patterns are the operator's standing "
+                "out-of-scope list and are omitted here by design.")
+        out.append("")
+        out.append("| Pattern |")
+        out.append("| --- |")
+        for patt in engagement_patterns:
+            s = str(patt or "").strip()
+            if s:
+                out.append(f"| `{_esc(s)}` |")
+        out.append("")
+    elif global_meta:
+        out.append("### Auto-lock whitelist rules")
+        out.append("")
+        out.append(
+            "No engagement-specific whitelist rules were added, but a "
+            "**persistent global whitelist** was in effect on the operator "
+            "workstation (`states/.sapmap_lock_whitelist.json`).  Its "
+            "patterns are the operator's standing out-of-scope list "
+            "and are omitted here by design.")
+        out.append("")
+
+    if unlock_log:
+        out.append("### Unlock audit log")
+        out.append("")
+        out.append(
+            "Every lift of a quarantine, in order.  A non-empty reason "
+            "is required by the engine, so this log is a complete "
+            "record of every time the engagement team chose to step out "
+            "of scope.")
+        out.append("")
+        out.append("| Host / UUID | Reason | By | At |")
+        out.append("| --- | --- | --- | --- |")
+        for r in unlock_log:
+            if not isinstance(r, dict):
+                continue
+            host = (r.get("host") or "").strip() or "—"
+            reason = (r.get("reason") or "").strip() or "—"
+            by = (r.get("by") or "").strip() or "—"
+            at = (r.get("at") or "").strip() or "—"
+            out.append(f"| `{_esc(host)}` | {_esc(reason)} | "
+                       f"{_esc(by)} | {_esc(at)} |")
+        out.append("")
+
     return out
 
 
@@ -3109,6 +3355,14 @@ def build_markdown_report(state: SAPMAPState,
         sections.append("---")
         sections.append("")
         sections.extend(snc_identity_section)
+    # Issue #85 — host-lock guardrail scoping section.  Placed late so it
+    # reads as methodology/scoping context for the numbers above (which
+    # exclude locked entities' live contact) rather than as a finding.
+    lock_section = _lock_section(state)
+    if lock_section:
+        sections.append("---")
+        sections.append("")
+        sections.extend(lock_section)
     for extra in (_impact_section(state),
                   _secstore_section(state),
                   _dbcon_section(state),
@@ -3200,6 +3454,13 @@ def _build_landscape_svg(state: SAPMAPState) -> str:
     # fill so the cloud tier is unmissable on the engagement map.
     items += [("btp", b) for b in sorted(
         btp_subs, key=lambda b: getattr(b, "uuid", ""))]
+    # SAP(Host)Control / Host Agents (#91) — a host-level management service,
+    # drawn as its own steel-slate box so it is not mis-attributed to a
+    # co-located SAP system on the engagement map.
+    hostctl_nodes = list(
+        (getattr(state, "host_control_nodes", {}) or {}).values())
+    items += [("hostctl", h) for h in sorted(
+        hostctl_nodes, key=lambda h: getattr(h, "host", ""))]
 
     if not items:
         return ('<div class="muted" style="text-align:center;padding:24px">'
@@ -3230,6 +3491,8 @@ def _build_landscape_svg(state: SAPMAPState) -> str:
         if kind == "sap":
             key = node.sid
         elif kind == "scc":
+            key = getattr(node, "host", "")
+        elif kind == "hostctl":
             key = getattr(node, "host", "")
         else:   # btp
             key = getattr(node, "uuid", "")
@@ -3295,7 +3558,33 @@ def _build_landscape_svg(state: SAPMAPState) -> str:
         return "#374151", "#1f2937"
 
     nodes_svg = []
+    # Issue #85 — host-lock guardrail: mark quarantined nodes on the snapshot.
+    try:
+        import sapmap_lock as _lock
+    except Exception:
+        _lock = None
+
+    def _append_lock_badge(bx, by):
+        # A padlock badge (top-left, opposite the ⚡ pwned bolt) marks a node
+        # excluded from further automated contact but kept on the map.
+        nodes_svg.append(
+            f'<circle cx="{bx:.1f}" cy="{by:.1f}" r="11" '
+            f'fill="#f0b429" stroke="#fff" stroke-width="2"/>')
+        nodes_svg.append(
+            f'<text x="{bx:.1f}" y="{by+4:.1f}" fill="#1f2937" '
+            f'font-size="12" font-weight="900" text-anchor="middle">🔒</text>')
+
     for kind, node in items:
+        _nlocked = False
+        if _lock is not None:
+            try:
+                if kind == "btp":
+                    _nlocked = _lock.is_btp_subaccount_locked(
+                        state, getattr(node, "uuid", ""))
+                else:
+                    _nlocked = _lock.is_locked(state, node)
+            except Exception:
+                _nlocked = False
         if kind == "sap":
             sid = node.sid
             host_text = node.hostname or node.ip or ""
@@ -3349,6 +3638,8 @@ def _build_landscape_svg(state: SAPMAPState) -> str:
                     f'fill="#fff" font-size="13" font-weight="900" '
                     f'text-anchor="middle">⚡</text>'
                 )
+            if _nlocked:
+                _append_lock_badge(x + 12, y + 12)
         elif kind == "scc":   # hexagonal frame
             host = getattr(node, "host", "")
             ver = getattr(node, "version", "") or "?"
@@ -3401,6 +3692,54 @@ def _build_landscape_svg(state: SAPMAPState) -> str:
                     f'fill="#fff" font-size="13" font-weight="900" '
                     f'text-anchor="middle">⚡</text>'
                 )
+            if _nlocked:
+                _append_lock_badge(x + 14, y + 14)
+        elif kind == "hostctl":   # steel-slate rectangle (host service, #91)
+            host = getattr(node, "host", "")
+            ver = getattr(node, "version", "") or "?"
+            cx, cy = pos[("hostctl", host)]
+            x, y = cx - box_w / 2, cy - box_h / 2
+            hc_pwned = bool(getattr(node, "pwned", False))
+            fill = "#1b2330"      # dark steel-slate (matches the GUI box)
+            stroke = "#8b0000" if hc_pwned else "#5c7a99"
+            nodes_svg.append(
+                f'<rect x="{x:.1f}" y="{y:.1f}" '
+                f'width="{box_w}" height="{box_h}" rx="8" ry="8" '
+                f'fill="{fill}" stroke="{stroke}" stroke-width="1.5"/>'
+            )
+            nodes_svg.append(
+                f'<text x="{cx:.1f}" y="{cy-12:.1f}" '
+                f'fill="#fff" font-size="13" font-weight="700" '
+                f'text-anchor="middle" font-family="-apple-system,Segoe UI,'
+                f'Helvetica,Arial,sans-serif">⚙ HOST AGENT</text>'
+            )
+            host_short = host if len(host) <= 22 else host[:21] + "…"
+            nodes_svg.append(
+                f'<text x="{cx:.1f}" y="{cy+6:.1f}" fill="#cbd5e1" '
+                f'font-size="10" text-anchor="middle" '
+                f'font-family="-apple-system,Segoe UI,Helvetica,Arial,'
+                f'sans-serif">{_hesc(host_short)}</text>'
+            )
+            meta = ("OS-exec: sapadm"
+                    if getattr(node, "os_exec_capable", False) else "v" + ver)
+            nodes_svg.append(
+                f'<text x="{cx:.1f}" y="{cy+22:.1f}" fill="#94a3b8" '
+                f'font-size="10" text-anchor="middle" '
+                f'font-family="-apple-system,Segoe UI,Helvetica,Arial,'
+                f'sans-serif">{_hesc(meta)}</text>'
+            )
+            if hc_pwned:
+                nodes_svg.append(
+                    f'<circle cx="{x+box_w-14:.1f}" cy="{y+14:.1f}" '
+                    f'r="11" fill="#f59e0b" stroke="#fff" stroke-width="2"/>'
+                )
+                nodes_svg.append(
+                    f'<text x="{x+box_w-14:.1f}" y="{y+18:.1f}" '
+                    f'fill="#fff" font-size="13" font-weight="900" '
+                    f'text-anchor="middle">⚡</text>'
+                )
+            if _nlocked:
+                _append_lock_badge(x + 14, y + 14)
         else:   # btp — cloud silhouette
             uuid = getattr(node, "uuid", "")
             label = (getattr(node, "display_name", "")
@@ -3463,13 +3802,15 @@ def _build_landscape_svg(state: SAPMAPState) -> str:
                     f'<text x="{x+box_w-14:.1f}" y="{y+18:.1f}" '
                     f'fill="#fff" font-size="13" font-weight="900" '
                     f'text-anchor="middle">⚡</text>')
+            if _nlocked:
+                _append_lock_badge(x + 16, y + 16)
 
     # ------------------------------------------------------------------
     # Legend (small, lower-right)
     # ------------------------------------------------------------------
     legend = (
-        f'<g transform="translate({width-310:.1f},{height-46:.1f})">'
-        f'<rect x="0" y="0" width="298" height="36" rx="6" ry="6" '
+        f'<g transform="translate({width-372:.1f},{height-46:.1f})">'
+        f'<rect x="0" y="0" width="360" height="36" rx="6" ry="6" '
         f'fill="#fff" stroke="#e5e7eb" stroke-width="1"/>'
         f'<rect x="10" y="10" width="14" height="14" rx="3" '
         f'fill="#1d4ed8"/><text x="30" y="22" font-size="10" '
@@ -3487,6 +3828,10 @@ def _build_landscape_svg(state: SAPMAPState) -> str:
         f'<circle cx="222" cy="17" r="6" fill="#f59e0b"/>'
         f'<text x="233" y="22" font-size="10" fill="#374151" '
         f'font-family="-apple-system,Segoe UI,sans-serif">⚡ pwned</text>'
+        # Issue #85 — padlock = locked / quarantined (excluded from contact)
+        f'<circle cx="294" cy="17" r="6" fill="#f0b429"/>'
+        f'<text x="305" y="22" font-size="10" fill="#374151" '
+        f'font-family="-apple-system,Segoe UI,sans-serif">🔒 locked</text>'
         f'</g>'
     )
 
@@ -4411,6 +4756,70 @@ def _html_scc_section(state: SAPMAPState) -> str:
         '</section>')
 
 
+def _html_hostcontrol_section(state: SAPMAPState) -> str:
+    """SAP(Host)Control / Host Agent inventory section (issue #91).
+
+    HTML counterpart of the Markdown ``_hostcontrol_section`` — one row per
+    host-level management agent, so Host-Agent exposure and the
+    OS-shell-via-SAPHostControl capability are attributed to the host service
+    itself rather than buried on a co-located SAP system's instance list.
+    """
+    hcs = (getattr(state, "host_control_nodes", {}) or {})
+    if not hcs:
+        return ""
+    rows = []
+    for host, hc in sorted(hcs.items()):
+        ports = ", ".join(str(p) for p in sorted((hc.ports or {}).keys())) \
+            or "1128, 1129"
+        managed = ", ".join(hc.linked_sids or hc.managed_sids or []) or "—"
+        osx = ('<span class="risk-pill" style="background:#c0392b">'
+               'sapadm</span>'
+               if getattr(hc, "os_exec_capable", False) else "—")
+        cves_conf = getattr(hc, "cves_confirmed", []) or []
+        cves_susp = getattr(hc, "cves_suspected", []) or []
+        cves_cell = ""
+        if cves_conf:
+            cves_cell += ('<span class="risk-pill" style="background:#c0392b">'
+                          + _hesc(", ".join(cves_conf)) + '</span> ')
+        if cves_susp:
+            cves_cell += ('<span class="badge" style="background:#f3d5c4;'
+                          'color:#943e00">' + _hesc(", ".join(cves_susp))
+                          + '</span>')
+        if not cves_cell:
+            cves_cell = "—"
+        pwned = ('<span class="risk-pill" style="background:#8b0000">'
+                 '⚡ PWNED</span>'
+                 if getattr(hc, "pwned", False) else "—")
+        rows.append(
+            f'<tr>'
+            f'<td class="mono"><b>{_hesc(host)}</b></td>'
+            f'<td>{_hesc(ports)}</td>'
+            f'<td>{_hesc(getattr(hc, "version", "") or "?")}</td>'
+            f'<td class="mono">{_hesc(managed)}</td>'
+            f'<td>{osx}</td>'
+            f'<td>{cves_cell}</td>'
+            f'<td>{pwned}</td>'
+            f'</tr>')
+    return (
+        '<section id="sec-hostcontrol">'
+        '<h2>⚙ SAP(Host)Control (Host Agents)</h2>'
+        '<p style="font-size:12px;color:#6b7280;margin:0 0 12px">'
+        'SAP Host Agent (SAPHostControl, TCP 1128/1129) is a host-level '
+        'management service that manages every SAP instance on the box. '
+        'It is surfaced as its own entity so its ports are not '
+        'mis-attributed to a co-located SAP system (issue #91). '
+        '<b>OS-exec sapadm</b> means an OS shell as <code>&lt;sid&gt;adm</code>'
+        '/<code>sapadm</code> via <code>/SAPHostControl.CGI</code> — which '
+        'owns every co-located SAP system on the host.'
+        '</p>'
+        '<table class="grid"><thead><tr>'
+        '<th>Host</th><th>Ports</th><th>Version</th>'
+        '<th>Manages (co-located SIDs)</th><th>OS-exec</th>'
+        '<th>CVEs</th><th>Pwned</th>'
+        '</tr></thead><tbody>' + "".join(rows) + '</tbody></table>'
+        '</section>')
+
+
 def _html_btp_section(state: SAPMAPState) -> str:
     """BTP subaccount inventory."""
     subs = (getattr(state, "btp_subaccounts", {}) or {})
@@ -4713,6 +5122,178 @@ def _html_snc_identity_section(state: SAPMAPState) -> str:
         f'<tbody>{"".join(rows)}</tbody></table></section>')
 
 
+def _html_lock_section(state: SAPMAPState) -> str:
+    """Issue #85 host-lock guardrail — HTML sibling of _lock_section.
+
+    Returns ``''`` when nothing is locked so the section is simply
+    omitted from the report.  Mirrors the markdown structure: narrative
+    block, then one table per dimension (hosts, BTP subaccounts,
+    whitelist rules), then the unlock audit log.
+    """
+    locked_hosts = list(getattr(state, "locked_hosts", []) or [])
+    locked_btp = list(getattr(state, "locked_btp_subaccounts", []) or [])
+    whitelist = list(getattr(state, "lock_whitelist", []) or [])
+    unlock_log = list(getattr(state, "unlock_log", []) or [])
+    # Same gating as _lock_section (its markdown sibling): the seeded
+    # whitelist alone does not trigger the section.
+    if not (locked_hosts or locked_btp or unlock_log):
+        return ""
+
+    # Record-key contract for the HTML section (mirrors _lock_section):
+    # locked_hosts / locked_btp_subaccounts records carry ``locked_by`` +
+    # ``locked_at`` (NOT ``by``/``at``) and an ``auto`` bool (NOT ``source``);
+    # auto-lock entries also carry the matched ``whitelist_pattern``.
+    # unlock_log is the only store that uses the short ``by``/``at``
+    # spelling — written by ``unlock_host``.
+
+    parts = [
+        '<section id="sec-lock-guardrail">'
+        '<h2>🔒 Scoping &amp; the host-lock guardrail</h2>'
+        '<p style="font-size:12px;color:#6b7280;margin:0 0 12px">'
+        'SAPMAP\'s lock guardrail (issue #85) marks a host — or a BTP '
+        'subaccount — as <b>out of scope</b> for this engagement.  A '
+        'locked entity stays fully visible on the map; its topology, '
+        'cached findings and trust-graph position all show normally.  '
+        'But every active operation (scan, probe, RFC, vuln check, '
+        'exploitation, propagation) refuses to touch it with a <code>'
+        '423 Locked</code>.  <b>Zero contact numbers on a locked entity '
+        'reflect this scoping choice, not the host\'s actual risk '
+        'posture.</b>  Lifting a lock requires a recorded reason — the '
+        'audit log at the bottom of this section captures every unlock '
+        'the engagement team recorded.</p>'
+    ]
+
+    if locked_hosts:
+        rows = []
+        for r in locked_hosts:
+            if not isinstance(r, dict):
+                continue
+            is_auto = bool(r.get("auto"))
+            reason = (r.get("reason") or "").strip()
+            patt = (r.get("whitelist_pattern") or "").strip()
+            if is_auto and patt and patt not in reason:
+                reason = (f"{reason} (whitelist: {patt})"
+                          if reason else f"whitelist match: {patt}")
+            rows.append(
+                f'<tr>'
+                f'<td class="mono"><b>{_hesc(r.get("host") or "—")}</b></td>'
+                f'<td>{"auto-lock" if is_auto else "manual"}</td>'
+                f'<td>{_hesc(reason or "—")}</td>'
+                f'<td>{_hesc(r.get("locked_by") or "—")}</td>'
+                f'<td style="font-size:11px">'
+                f'{_hesc(r.get("locked_at") or "—")}</td>'
+                f'</tr>')
+        parts.append(
+            '<h3 style="margin:18px 0 6px;font-size:14px">'
+            'Locked hosts</h3>'
+            '<p style="font-size:12px;color:#6b7280;margin:0 0 8px">'
+            'Every co-located SAP node, Host Agent or Cloud Connector on '
+            'one of these hosts is covered (host-scoped, not per-SID).  '
+            'Auto-lock entries carry the matching whitelist pattern '
+            'inside the reason.</p>'
+            '<table class="grid"><thead><tr>'
+            '<th>Host</th><th>Source</th><th>Reason</th><th>By</th>'
+            '<th>Locked at</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table>')
+
+    if locked_btp:
+        rows = []
+        for r in locked_btp:
+            if not isinstance(r, dict):
+                continue
+            rows.append(
+                f'<tr>'
+                f'<td class="mono"><b>{_hesc(r.get("uuid") or "—")}</b></td>'
+                f'<td>{_hesc(r.get("reason") or "—")}</td>'
+                f'<td>{_hesc(r.get("locked_by") or "—")}</td>'
+                f'<td style="font-size:11px">'
+                f'{_hesc(r.get("locked_at") or "—")}</td>'
+                f'</tr>')
+        parts.append(
+            '<h3 style="margin:18px 0 6px;font-size:14px">'
+            'Locked BTP subaccounts</h3>'
+            '<p style="font-size:12px;color:#6b7280;margin:0 0 8px">'
+            'BTP subaccounts have no host, so they lock by UUID.  The '
+            'whitelist does not apply to subaccounts (nothing to match '
+            'on) — these are manual-lock only.  Region-wide discovery '
+            'stays open; the quarantine is per-subaccount, not '
+            'per-region.</p>'
+            '<table class="grid"><thead><tr>'
+            '<th>Subaccount UUID</th><th>Reason</th>'
+            '<th>By</th><th>Locked at</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table>')
+
+    # Issue #85 follow-up: hide operator's private global rules from the
+    # engagement deliverable (see _lock_section for the full rationale).
+    global_meta = {str(p).strip().lower() for p
+                   in (getattr(state, "global_lock_whitelist_patterns", None)
+                       or set())}
+    engagement_patterns = [p for p in whitelist
+                           if str(p).strip().lower() not in global_meta]
+    _global_note = ''
+    if global_meta:
+        _global_note = (
+            '<p style="font-size:12px;color:#6b7280;margin:0 0 8px">'
+            '<b>Note:</b> a <b>persistent global whitelist</b> on the '
+            'operator workstation '
+            '(<code>states/.sapmap_lock_whitelist.json</code>) was also '
+            'in effect during this engagement.  Its patterns are the '
+            "operator's standing out-of-scope list and are omitted "
+            'here by design.</p>')
+    if engagement_patterns:
+        rows = []
+        for patt in engagement_patterns:
+            s = str(patt or "").strip()
+            if s:
+                rows.append(
+                    f'<tr><td class="mono"><b>{_hesc(s)}</b></td></tr>')
+        parts.append(
+            '<h3 style="margin:18px 0 6px;font-size:14px">'
+            'Auto-lock whitelist rules</h3>'
+            '<p style="font-size:12px;color:#6b7280;margin:0 0 8px">'
+            'Patterns pre-registered so any matching host discovered '
+            'during the engagement is auto-locked and skipped by the '
+            'pre-scan filter.  Each pattern is an IP, CIDR, hostname '
+            'or domain suffix.</p>'
+            + _global_note +
+            '<table class="grid"><thead><tr>'
+            '<th>Pattern</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table>')
+    elif global_meta:
+        parts.append(
+            '<h3 style="margin:18px 0 6px;font-size:14px">'
+            'Auto-lock whitelist rules</h3>' + _global_note)
+
+    if unlock_log:
+        rows = []
+        for r in unlock_log:
+            if not isinstance(r, dict):
+                continue
+            rows.append(
+                f'<tr>'
+                f'<td class="mono"><b>{_hesc(r.get("host") or "—")}</b></td>'
+                f'<td>{_hesc(r.get("reason") or "—")}</td>'
+                f'<td>{_hesc(r.get("by") or "—")}</td>'
+                f'<td style="font-size:11px">'
+                f'{_hesc(r.get("at") or "—")}</td>'
+                f'</tr>')
+        parts.append(
+            '<h3 style="margin:18px 0 6px;font-size:14px">'
+            'Unlock audit log</h3>'
+            '<p style="font-size:12px;color:#6b7280;margin:0 0 8px">'
+            'Every lift of a quarantine, in order.  A non-empty reason '
+            'is required by the engine, so this log is a complete '
+            'record of every time the engagement team chose to step out '
+            'of scope.</p>'
+            '<table class="grid"><thead><tr>'
+            '<th>Host / UUID</th><th>Reason</th><th>By</th>'
+            '<th>At</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table>')
+
+    parts.append('</section>')
+    return "".join(parts)
+
+
 def _html_cert_auth_destinations_section(state: SAPMAPState) -> str:
     """Cert-authenticated Type-G / H HTTP destinations."""
     rows_data: list[tuple[str, str, str, str, str, bool]] = []
@@ -4874,6 +5455,20 @@ def build_html_report(state: SAPMAPState,
     total_systems = len(nodes) + len(sccs) + len(btp_subs) + len(hostctls)
     total_pwned = len(pwned) + scc_pwned + btp_pwned + hostctl_pwned
     pct_pwned = (100 * total_pwned // total_systems) if total_systems else 0
+    # Issue #85 — count quarantined (locked) entities for the KPI card: SAP
+    # nodes / SCC / Host Agents on a locked host, plus UUID-locked BTP
+    # subaccounts.  Locked entities stay counted in total_systems (visible).
+    locked_count = 0
+    try:
+        import sapmap_lock as _lock85
+        locked_count = (
+            sum(1 for n in nodes if _lock85.is_locked(state, n))
+            + sum(1 for s in sccs.values() if _lock85.is_locked(state, s))
+            + sum(1 for h in hostctls.values() if _lock85.is_locked(state, h))
+            + len([1 for r in (getattr(state, "locked_btp_subaccounts", None)
+                               or []) if (r.get("uuid") or "").strip()]))
+    except Exception:
+        locked_count = 0
     # Edge counts.  "Total" includes every RFC / HTTP / synthetic
     # destination on the map; "SAP_ALL" surfaces the biggest-blast-
     # radius edges so the KPI card reads as a risk number, not just a
@@ -5014,10 +5609,13 @@ def build_html_report(state: SAPMAPState,
                 f'{_hesc(posture_label)}</span>')
         else:
             posture_cell = f'<span class="muted">{_hesc(posture_label)}</span>'
+        roles = _node_instance_roles(n)
+        type_html = _hesc(n.system_type or "—") + (
+            f' <span class="muted">({_hesc(roles)})</span>' if roles else "")
         inv_rows += (
             f'<tr>'
             f'<td class="mono"><b>{_hesc(sid)}</b></td>'
-            f'<td>{_hesc(n.system_type or "—")}</td>'
+            f'<td>{type_html}</td>'
             f'<td>{_hesc(n.os_type or "—")}</td>'
             f'<td>{_hesc(n.db_type or "—")}</td>'
             f'<td class="mono">{_hesc(n.hostname or n.ip or "—")}</td>'
@@ -5281,10 +5879,13 @@ def build_html_report(state: SAPMAPState,
     # underlying landscape state doesn't warrant the section, so empty
     # engagements don't accumulate empty section blocks.
     scc_section_html = _html_scc_section(state)
+    hostcontrol_section_html = _html_hostcontrol_section(state)
     btp_section_html = _html_btp_section(state)
     cloud_lat_section_html = _html_cloud_lateral_section(state)
     cert_dest_section_html = _html_cert_auth_destinations_section(state)
     snc_identity_section_html = _html_snc_identity_section(state)
+    # Issue #85 — host-lock guardrail scoping section.
+    lock_section_html = _html_lock_section(state)
     attack_coverage_html = _html_attack_coverage_section(state)
     compliance_coverage_html = _html_compliance_coverage_section(state)
     blast_radius_section_html = _html_blast_radius_section(state)
@@ -5322,6 +5923,8 @@ def build_html_report(state: SAPMAPState,
                               bool(capability_html)),
         ("sec-scc",           "☁️ SAP Cloud Connectors",
                               bool(scc_section_html)),
+        ("sec-hostcontrol",   "⚙ SAP(Host)Control (Host Agents)",
+                              bool(hostcontrol_section_html)),
         ("sec-btp",           "☁️ SAP BTP subaccounts",
                               bool(btp_section_html)),
         ("sec-cloud-lat",     "🌉 Cloud ↔ on-prem lateral moves",
@@ -5330,6 +5933,8 @@ def build_html_report(state: SAPMAPState,
                               bool(cert_dest_section_html)),
         ("sec-snc-identity",  "🔐 SNC client identity (looted PSEs)",
                               bool(snc_identity_section_html)),
+        ("sec-lock-guardrail", "🔒 Scoping & the host-lock guardrail",
+                              bool(lock_section_html)),
         ("sec-medinfo",       "ℹ️ Medium & informational findings",
                               bool(med_info_html)),
         ("sec-impact",        "💰 Business impact",
@@ -5491,8 +6096,14 @@ def build_html_report(state: SAPMAPState,
   <div class="kpis">
     {_kpi_card("Systems discovered", str(total_systems),
                 f"{abap} ABAP · {java} Java · {routers} SAProuter · "
-                f"{len(sccs)} SCC · {len(btp_subs)} BTP",
+                f"{len(sccs)} SCC · {len(btp_subs)} BTP"
+                + (f" · {len(hostctls)} Host Agent" if hostctls else ""),
                 "#0969da")}
+    {_kpi_card("SAP instance roles",
+                str(sum(_instance_role_counts(state).values()) or "0"),
+                _format_role_counts(_instance_role_counts(state))
+                  or "no roles derived",
+                "#0969da" if _instance_role_counts(state) else "#d0d7de")}
     {_kpi_card("Systems pwned", f"{total_pwned}/{total_systems}",
                 f"{pct_pwned}% of landscape",
                 "#db6d28" if total_pwned else "#3fb950")}
@@ -5529,6 +6140,16 @@ def build_html_report(state: SAPMAPState,
                   else "none in scope")),
                 "#f85149" if btp_pwned else
                 ("#0969da" if btp_subs else "#d0d7de"))}
+    {_kpi_card("SAP(Host)Control", f"{len(hostctls)}",
+                (f"{hostctl_pwned} Host Agents pwned (OS-exec)"
+                 if hostctl_pwned else
+                 ("0 compromised" if hostctls else "none in scope")),
+                "#f85149" if hostctl_pwned else
+                ("#0969da" if hostctls else "#d0d7de"))}
+    {_kpi_card("Hosts quarantined", str(locked_count),
+                "locked — excluded from contact" if locked_count
+                else "none locked",
+                "#f0b429" if locked_count else "#d0d7de")}
     {_kpi_card("SNC-enforced systems",
                 str(_count_snc_enforced(state)),
                 ("needs looted PSE or operator SNC posture"
@@ -5619,12 +6240,16 @@ def build_html_report(state: SAPMAPState,
 
   {scc_section_html}
 
+  {hostcontrol_section_html}
+
   {btp_section_html}
 
   {cloud_lat_section_html}
 
   {cert_dest_section_html}
   {snc_identity_section_html}
+
+  {lock_section_html}
 
   {med_info_html}
 
