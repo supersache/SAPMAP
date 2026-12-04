@@ -431,8 +431,10 @@ def clear_snc_identity() -> str:
 @mcp.tool()
 def configure_system(sid: str, system_type: str = "",
                      db_type: str = "", os_type: str = "",
-                     saprouter: str = "") -> str:
-    """Configure system metadata for a node (type, DB, OS, SAProuter).
+                     saprouter: str = "",
+                     gw_source_ip: str = "", snc_partnername: str = "") -> str:
+    """Configure system metadata for a node (type, DB, OS, SAProuter,
+    GW source IP, SNC partner name).
 
     Args:
         sid: Target system SID
@@ -440,6 +442,11 @@ def configure_system(sid: str, system_type: str = "",
         db_type: HDB (HANA), ADA (MaxDB), MSS (MSSQL), ORA (Oracle), DB6 (DB2)
         os_type: Linux, Windows NT, AIX, etc.
         saprouter: SAProuter route string
+        gw_source_ip: Source IP the GW SAPXPG F_SAP_INIT advertises, so
+            SAProuter/NAT runs don't hang at P3 (#79/#232). Every GW-touching
+            exploit on this node inherits it. Pass "-" to clear (auto-detect).
+        snc_partnername: SNC partner name for authenticated SNC connections
+            (mirrors the GUI "Add SNC Name" override). Pass "-" to clear.
     """
     results = {}
     if system_type:
@@ -454,6 +461,16 @@ def configure_system(sid: str, system_type: str = "",
     if saprouter:
         results["saprouter"] = _api("POST", f"/api/node/{sid}/set_saprouter",
                                     {"saprouter": saprouter})
+    # A literal "-" clears the field (an empty default means "leave unchanged",
+    # so there has to be an explicit clear sentinel).
+    if gw_source_ip:
+        results["gw_source_ip"] = _api(
+            "POST", f"/api/node/{sid}/set_gw_source_ip",
+            {"gw_source_ip": "" if gw_source_ip == "-" else gw_source_ip})
+    if snc_partnername:
+        results["snc_partnername"] = _api(
+            "POST", f"/api/node/{sid}/set_snc_name",
+            {"snc_partnername": "" if snc_partnername == "-" else snc_partnername})
     return json.dumps(results)
 
 
@@ -539,6 +556,8 @@ def check_vulnerability(sid: str, vuln: str) -> str:
                 1421005 / 2696233; ms/* profile parameters and kernel
                 build identity leaked pre-auth on port 81NN)
             - cve_2025_31324: VisualComposer JSP RCE
+            - cve_2025_42884: EP PCM admin WS unauth JNDI injection
+                (SAP Note 3660969 — Java only; non-destructive probe)
             - cve_2020_6287: RECON Java user creation
             - cve_2022_22536: ICMAD HTTP smuggling
             - linux_lpe: Linux root LPE viability
@@ -546,8 +565,10 @@ def check_vulnerability(sid: str, vuln: str) -> str:
             - all_gw: Check all systems for GW vulnerability
             - all_ms: Check all for MS betrusted
             - all_ms_info: Sweep MS text/dump info disclosure
+            - all_cve_42884: Sweep CVE-2025-42884 (EP PCM JNDI injection)
+            - all_cve_58240: Sweep CVE-2026-58240 (MS ASCS_GW rogue reg.)
             - all_vulns: Full vulnerability sweep on all systems
-              (includes ms_info)
+              (includes ms_info and CVE-2026-58240)
     """
     vuln = vuln.lower().strip()
 
@@ -556,8 +577,10 @@ def check_vulnerability(sid: str, vuln: str) -> str:
         "all_ms": "/api/actions/check_all_ms",
         "all_ms_info": "/api/actions/check_all_ms_info_disclosure",
         "all_cve_31324": "/api/actions/check_all_cve_31324",
+        "all_cve_42884": "/api/actions/check_all_cve_42884",
         "all_cve_6287": "/api/actions/check_all_cve_6287",
         "all_cve_22536": "/api/actions/check_all_cve_22536",
+        "all_cve_58240": "/api/actions/check_all_cve_58240",
         "all_vulns": "/api/actions/check_all_vulns",
     }
     per_system = {
@@ -565,6 +588,7 @@ def check_vulnerability(sid: str, vuln: str) -> str:
         "ms": f"/api/node/{sid}/check_ms",
         "ms_info": f"/api/node/{sid}/check_ms_info_disclosure",
         "cve_2025_31324": f"/api/node/{sid}/check_cve_2025_31324",
+        "cve_2025_42884": f"/api/node/{sid}/check_cve_2025_42884",
         "cve_2020_6287": f"/api/node/{sid}/check_cve_2020_6287",
         "cve_2022_22536": f"/api/node/{sid}/check_cve_2022_22536",
         "linux_lpe": f"/api/node/{sid}/check_linux_lpe",
@@ -599,17 +623,24 @@ def exploit(sid: str, action: str, method: str = "",
         action: Exploitation action:
             - create_user: Create SAPMAP user with SAP_ALL (ABAP)
             - create_user_java: Create SAPMAP user on Java stack
+              (method=auto|gw|cve_31324|cve_42884|sapcontrol — cve_42884
+              uses the EP PCM JNDI→RMI gadget + JSP webshell)
             - betrusted: Inject attacker IP into GW trust (10KBlaze step 1)
             - betrusted_chain: Full 10KBlaze chain (betrusted → GW → user)
             - exploit_cve_31324: CVE-2025-31324 JSP shell command
+            - exploit_cve_42884: CVE-2025-42884 (EP PCM JNDI → RMI). method=
+              "dropshell" (default) drops+verifies a JSP webshell for captured
+              output (Windows); method="command" fires one blind OS command
+              (needs `command`).
             - lpe: Local privilege escalation (assign SAP_ALL)
             - exploit_linux_lpe: Root LPE on Linux
             - exploit_windows_lpe: SYSTEM LPE on Windows
-        method: Sub-method (e.g. gw_exploit, credentials, cve_31324, gw)
+        method: Sub-method (e.g. gw_exploit, credentials, cve_31324,
+            cve_42884, gw; or dropshell/command for exploit_cve_42884)
         client: SAP client (default 001)
         confirm: Must be true to execute exploitation actions
         attacker_ip: For betrusted — your IP or 'auto'
-        command: For exploit_cve_31324/linux_lpe/windows_lpe — OS command
+        command: For exploit_cve_31324/42884(command)/linux_lpe/windows_lpe
     """
     if (ro := _read_only_guard()):
         return ro
@@ -641,6 +672,13 @@ def exploit(sid: str, action: str, method: str = "",
     elif action == "exploit_cve_31324":
         resp = _api("POST", f"/api/node/{sid}/exploit_cve_2025_31324",
                     {"command": command or "whoami"})
+    elif action == "exploit_cve_42884":
+        mode = (method or "dropshell").strip().lower()
+        payload = {"mode": mode}
+        if mode == "command":
+            payload["command"] = command or "whoami"
+        resp = _api("POST", f"/api/node/{sid}/exploit_cve_2025_42884",
+                    payload)
     elif action == "lpe":
         resp = _api("POST", f"/api/node/{sid}/lpe",
                     {"method": method} if method else {})
@@ -666,7 +704,8 @@ def exec_command(sid: str, cmdline: str, method: str = "gateway",
     Args:
         sid: Target system SID (must be pwned)
         cmdline: Shell command to execute
-        method: Execution channel — gateway, sxpg, cve_31324, sapcontrol
+        method: Execution channel — gateway, sxpg, cve_31324, cve_42884,
+            sapcontrol
         confirm: Must be true to execute
     """
     if (ro := _read_only_guard()):
@@ -1610,6 +1649,221 @@ def run_sapmap_action(action: str, target: str = "",
         })
     _wait_for_tasks(timeout=600)
     return json.dumps(resp)
+
+
+# ===== TOOLS: Lock guardrail (issue #85) =====
+
+@mcp.tool()
+def list_locked() -> str:
+    """List everything currently quarantined by the lock guardrail (#85).
+
+    Returns a summary of:
+      * locked_hosts — SAP + Host Agent + SCC co-located boxes (host-keyed)
+      * locked_btp_subaccounts — BTP subaccounts (UUID-keyed, no host)
+      * lock_whitelist — auto-lock rules (pattern, note, auto_lock flag)
+      * unlock_log — audit trail of every lift (reason, by, at)
+
+    Each entry is safe to inspect — none of these calls contact the
+    locked target.  The guardrail is explained in the SAPMAP wiki
+    ("Lock guardrail") and in the engagement report's host-lock section.
+    """
+    state = _api("GET", "/api/state")
+    return json.dumps({
+        "locked_hosts":
+            state.get("locked_hosts", []) or [],
+        "locked_btp_subaccounts":
+            state.get("locked_btp_subaccounts", []) or [],
+        "lock_whitelist":
+            state.get("lock_whitelist", []) or [],
+        "unlock_log":
+            state.get("unlock_log", []) or [],
+    }, indent=2)
+
+
+@mcp.tool()
+def lock_host(sid: str, reason: str = "", by: str = "") -> str:
+    """Quarantine a SAP node's host from any further automated contact.
+
+    Host-scoped: every co-located SID on the same box is covered.  The
+    host stays fully visible in the map, diff and report — only active
+    operations (scan / probe / RFC / vuln check / exploitation /
+    propagation) are blocked.
+
+    Args:
+        sid:    Target node SID (its host is what gets locked)
+        reason: Free-text reason (recorded for team traceability)
+        by:     Operator name (optional; audit log)
+    """
+    return json.dumps(_api("POST", f"/api/node/{sid}/lock", {
+        "reason": reason, "by": by,
+    }))
+
+
+@mcp.tool()
+def unlock_host(sid: str, reason: str, by: str = "") -> str:
+    """Lift the host-scoped lock for this SAP node.
+
+    A non-empty reason is REQUIRED (the backend returns HTTP 400 on a
+    blank reason) — it ends up in the unlock audit log.  Re-arming
+    happens automatically on the next discovery wave if the host
+    still matches a whitelist rule.
+
+    Args:
+        sid:    Target node SID
+        reason: Why the quarantine is being lifted (required)
+        by:     Operator name (optional; audit log)
+    """
+    return json.dumps(_api("POST", f"/api/node/{sid}/unlock", {
+        "reason": reason, "by": by,
+    }))
+
+
+@mcp.tool()
+def lock_scc_host(host: str, reason: str = "", by: str = "") -> str:
+    """Quarantine a SAP Cloud Connector host.
+
+    Co-located SAP nodes on the same box are covered too (one host,
+    one lock).  Only probe / pull / extract / hash-download routes
+    are blocked — loot-only actions (analyse_pp, decrypt_ssfs, online
+    hash lookup) stay available.
+
+    Args:
+        host:   SCC host (IP or hostname — what the map shows)
+        reason: Free-text reason (recorded)
+        by:     Operator name (optional)
+    """
+    import urllib.parse
+    return json.dumps(_api(
+        "POST", f"/api/scc/{urllib.parse.quote(host, safe='')}/lock",
+        {"reason": reason, "by": by}))
+
+
+@mcp.tool()
+def unlock_scc_host(host: str, reason: str, by: str = "") -> str:
+    """Lift the lock on a SAP Cloud Connector host.  Non-empty reason
+    required."""
+    import urllib.parse
+    return json.dumps(_api(
+        "POST", f"/api/scc/{urllib.parse.quote(host, safe='')}/unlock",
+        {"reason": reason, "by": by}))
+
+
+@mcp.tool()
+def lock_hostcontrol_host(host: str, reason: str = "", by: str = "") -> str:
+    """Quarantine a SAP(Host)Control / Host Agent host (#91).
+
+    Host-scoped: every co-located SAP system on the same box is covered
+    too (one host, one lock).  The Host Agent and co-located systems are
+    excluded from all further automated contact while staying visible on
+    the map and in the engagement report.
+
+    Args:
+        host:   Host Agent host (IP or hostname — what the map shows)
+        reason: Free-text reason (recorded)
+        by:     Operator name (optional)
+    """
+    import urllib.parse
+    return json.dumps(_api(
+        "POST", f"/api/hostcontrol/{urllib.parse.quote(host, safe='')}/lock",
+        {"reason": reason, "by": by}))
+
+
+@mcp.tool()
+def unlock_hostcontrol_host(host: str, reason: str, by: str = "") -> str:
+    """Lift the lock on a SAP(Host)Control / Host Agent host.  Non-empty
+    reason required."""
+    import urllib.parse
+    return json.dumps(_api(
+        "POST", f"/api/hostcontrol/{urllib.parse.quote(host, safe='')}/unlock",
+        {"reason": reason, "by": by}))
+
+
+@mcp.tool()
+def lock_btp_subaccount(uuid: str, reason: str = "", by: str = "") -> str:
+    """Quarantine a BTP subaccount (UUID-keyed, since a subaccount has no
+    host).
+
+    Blocks the destination-pull endpoints against this subaccount.
+    Region-wide discovery (/api/btp/enumerate) stays open — the lock
+    is per-subaccount, not per-region.
+
+    Args:
+        uuid:   Subaccount UUID (what the map shows)
+        reason: Free-text reason (recorded)
+        by:     Operator name (optional)
+    """
+    import urllib.parse
+    return json.dumps(_api(
+        "POST",
+        f"/api/btp/subaccount/{urllib.parse.quote(uuid, safe='')}/lock",
+        {"reason": reason, "by": by}))
+
+
+@mcp.tool()
+def unlock_btp_subaccount(uuid: str, reason: str, by: str = "") -> str:
+    """Lift the lock on a BTP subaccount.  Non-empty reason required."""
+    import urllib.parse
+    return json.dumps(_api(
+        "POST",
+        f"/api/btp/subaccount/{urllib.parse.quote(uuid, safe='')}/unlock",
+        {"reason": reason, "by": by}))
+
+
+@mcp.tool()
+def lock_whitelist(action: str = "list", pattern: str = "",
+                   scope: str = "") -> str:
+    """Manage the auto-lock whitelist (pre-scan filter + auto-lock on
+    discovery).
+
+    Pattern is IP / CIDR / hostname / domain suffix.  When a newly-
+    discovered host matches, the pre-scan filter refuses to open a
+    socket against it and the node-creation funnel auto-locks it.
+
+    ``scope`` picks whether the add/remove is per-engagement (this
+    ``.sapmap`` only) or persistent across every launch:
+
+      * ``'session'`` — the live whitelist only; disappears when you
+        load a different engagement (or start fresh without loading
+        one).  Default on **add**.
+      * ``'global'`` — also written to ``states/.sapmap_lock_whitelist``
+        so the rule is in force on every future launch, independent of
+        which ``.sapmap`` is loaded.
+      * ``'all'`` — remove-only: strip the pattern from this session
+        AND from the persistent global file.  Default on **remove**.
+
+    The listing (``action='list'``) returns the live whitelist and a
+    ``global_patterns`` subset so a caller can tell session rules from
+    persistent ones.
+
+    Args:
+        action:  'list' (default) | 'add' | 'remove'
+        pattern: e.g. "192.168.9.0/24", "ec2.amazonaws.com".  Required
+                 for add / remove.
+        scope:   'session' | 'global' | 'all' (empty = server default).
+    """
+    a = (action or "list").strip().lower()
+    s = (scope or "").strip().lower()
+    if a == "list":
+        return json.dumps(_api("GET", "/api/lock_whitelist"))
+    if a == "add":
+        if not (pattern or "").strip():
+            return json.dumps({
+                "error": "lock_whitelist add: 'pattern' is required"})
+        body = {"pattern": pattern}
+        if s:
+            body["scope"] = s
+        return json.dumps(_api("POST", "/api/lock_whitelist", body))
+    if a == "remove":
+        if not (pattern or "").strip():
+            return json.dumps({
+                "error": "lock_whitelist remove: 'pattern' is required"})
+        body = {"pattern": pattern}
+        if s:
+            body["scope"] = s
+        return json.dumps(_api("DELETE", "/api/lock_whitelist", body))
+    return json.dumps({
+        "error": f"lock_whitelist: unknown action {action!r} "
+                 f"(expected 'list' | 'add' | 'remove')"})
 
 
 # ---------------------------------------------------------------------------

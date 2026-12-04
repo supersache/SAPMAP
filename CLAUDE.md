@@ -46,6 +46,7 @@ No build step, no linting config, no pre-commit hooks.
 - **`sapmap.py`** — CLI parsing, Bottle HTTP server launch, GUI window management
 - **`modules/core/sapmap_state.py`** — Session persistence via `.sapmap` JSON files; RFC cache; loot directory management
 - **`modules/core/sapmap_models.py`** — Core dataclasses (`SAPNode`, `RFCConnection`, `Credentials`, `SAPMAPState`); all support `to_dict()` / `from_dict()` for JSON serialization
+- **`modules/core/sap_port_scheme.py`** — Canonical SAP port-number scheme (the single source of truth for 32NN dispatcher / 33NN gateway / 36NN MS / 3NN13 HANA SystemDB / 5NN13 Java P4 / etc.); `sapmap_config.FAST_SCAN_PORT_PATTERNS` derives from it, and the GUI mirrors it as `SAP_PORT_SCHEME_JS` for per-port tooltips (parity-tested)
 
 ### GUI & Visualization
 
@@ -67,6 +68,7 @@ No build step, no linting config, no pre-commit hooks.
 - **`modules/exploitation/sap_gw_xpg_standalone.py`** — Pure-Python Gateway SAPXPG exploit (unauth `STARTED_PRG=sapxpg` via permissive `reginfo`/`secinfo`; SAP Note 1408081 / CVE-2019-0330)
 - **`modules/exploitation/sap_ms_betrusted.py` + `sap_betrusted_chain.py`** — Message Server internal port exploitation (CVE-2020-6207)
 - **`modules/exploitation/sap_cve_2025_31324.py`** — VisualComposer JSP webshell deployment via chunked-base64 file writes
+- **`modules/exploitation/sap_cve_2025_42884.py`** — SAP NetWeaver AS Java Enterprise Portal PCM admin WS unauthenticated JNDI injection → RMI deserialization RCE (SAP Note 3660969 / CVE-2025-42884). Detection via a benign JNDI timing oracle (no serialized object sent); gated RCE reuses the CVE-2025-31324 SAPojoChain gadget over a `_JRMPReturnServer`; `drop_cve_2025_42884_shell` (in `sapmap_exploit`) drops the shared `_JSP_WEBSHELL` for captured-output post-ex, so the OS-exec dispatcher, File Browser and JDBC-JSP deploy all run over it on a 42884-only box (Windows)
 - **`modules/exploitation/sap_db_sql_writers.py`** — Multi-DB SQL generator (HANA, MSSQL, Oracle, MaxDB, DB2) for user creation via OS command injection
 - **`modules/exploitation/sap_dpmon_sapstar.py`** — dpmon virtual SAP\* activation primitive (SAP Note 3303172, kernel ≥ 790, ABAP-only).  Pure-shell pipeline that walks `dpmon`'s menu via piped stdin, captures the one-time password, returns a parsed dict.  Caller-supplied `exec_fn(cmd) -> str` adapts to any OS-exec channel (GW SAPXPG for unauth Phase-2 exploit, SXPG_STEP_XPG_START for authenticated LPE)
 

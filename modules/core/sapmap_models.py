@@ -121,17 +121,43 @@ class Finding:
 class InstanceInfo:
     instance_nr: str           # e.g. "00"
     ip: str = ""
+    # Issue #246 — the host this instance actually runs on, when it differs
+    # from the node-level host.  A single SAPNode can carry instances on
+    # DIFFERENT physical hosts (e.g. the Message-Server/ASCS host plus app
+    # servers elsewhere); the node-level ip/hostname is only one of them.
+    # Producers that know the per-instance host (MS app-server import, the
+    # SAPology deep-scan bridge) populate this so the gateway/exploit paths
+    # connect to the box that actually owns the port, not node.ip.  Empty
+    # when unknown — readers fall back to inst.ip → node.ip → node.hostname.
+    hostname: str = ""
     ports: dict = field(default_factory=dict)        # {port_int: "open"/"service_name"}
     services: dict = field(default_factory=dict)      # {service_name: detail}
     info: dict = field(default_factory=dict)           # arbitrary k/v from sapcontrol etc.
+    # SAP instance role (#248): the kind of instance this is, in SAP's own
+    # vocabulary — "ASCS"/"SCS" (ABAP/Java Central Services), "ERS" (Enqueue
+    # Replication), "PAS"/"AAS" (Primary/Additional Application Server), "J"
+    # (Java AS), "G" (standalone Gateway), "W" (Web Dispatcher), "HDB" (HANA),
+    # "SMDA" (Diagnostics Agent), or "" when unknown.  Derived by
+    # SAPNode.recompute_instance_roles(); never hand-set by producers.
+    instance_type: str = ""
+    # How instance_type was obtained: "name" (from the SAP instance name,
+    # authoritative), "inferred" (from the port fingerprint), "" (unknown).
+    role_source: str = ""
+    # Raw SAP instance name when discovered (e.g. "ASCS01", "DVEBMGS00"),
+    # else "".  Preferred over the port fingerprint when present.
+    instance_name: str = ""
 
     def to_dict(self) -> dict:
         return {
             "instance_nr": self.instance_nr,
             "ip": self.ip,
+            "hostname": self.hostname,
             "ports": {str(k): v for k, v in self.ports.items()},
             "services": self.services,
             "info": self.info,
+            "instance_type": self.instance_type,
+            "role_source": self.role_source,
+            "instance_name": self.instance_name,
         }
 
     @classmethod
@@ -139,10 +165,126 @@ class InstanceInfo:
         return cls(
             instance_nr=d["instance_nr"],
             ip=d.get("ip", ""),
+            hostname=d.get("hostname", ""),
             ports={int(k): v for k, v in d.get("ports", {}).items()},
             services=d.get("services", {}),
             info=d.get("info", {}),
+            instance_type=d.get("instance_type", ""),
+            role_source=d.get("role_source", ""),
+            instance_name=d.get("instance_name", ""),
         )
+
+
+# ---------------------------------------------------------------------------
+# SAP instance-role derivation (#248)
+# ---------------------------------------------------------------------------
+#
+# SAPMAP maps a host's ports accurately but SAP (and every admin) names each
+# instance by its ROLE.  These helpers derive that role from the SAP instance
+# name when known, else from the port fingerprint + the node's stack, so the
+# map/details/report can show "PAS 00 / ASCS 01" instead of a bare "00, 01".
+
+# Instance-name prefix -> role code.  Order matters: longer / more specific
+# prefixes first (DVEBMGS before D, JC before J, SMDA is distinct from SCS).
+_INSTANCE_NAME_ROLE_PREFIXES = (
+    ("DVEBMGS", "PAS"),   # legacy ABAP central instance (primary app server)
+    ("ASCS", "ASCS"),     # ABAP Central Services (Message Server + Enqueue)
+    ("SCS", "SCS"),       # Java Central Services
+    ("ERS", "ERS"),       # Enqueue Replication Server
+    ("SMDA", "SMDA"),     # Solution Manager Diagnostics Agent
+    ("HDB", "HDB"),       # SAP HANA database
+    ("JC", "J"),          # legacy Java central instance
+    ("J", "J"),           # Java application server
+    ("W", "W"),           # Web Dispatcher
+    ("G", "G"),           # standalone Gateway
+    ("D", "PAS"),         # ABAP application server (PAS vs AAS resolved by rank)
+)
+
+# Human-readable descriptions for the role codes (for tooltips / reports).
+# ASCS/SCS wording spells out the two services they run (Message Server +
+# Enqueue) — the standalone-enqueue server shares the central-services
+# instance.  No single canonical standalone-enqueue port exists (SAP
+# sources split 32NN vs 39NN by version), so we only surface the
+# component, not a port; ERS replication is modelled as a separate role.
+# Issue #249.
+INSTANCE_ROLE_LABELS = {
+    "ASCS": "ABAP Central Services (Message Server + Enqueue)",
+    "SCS": "Java Central Services (Message Server + Enqueue)",
+    "ERS": "Enqueue Replication Server",
+    "PAS": "Primary Application Server",
+    "AAS": "Additional Application Server",
+    "J": "Java Application Server",
+    "G": "Standalone Gateway",
+    "W": "Web Dispatcher",
+    "HDB": "HANA Database",
+    "SMDA": "Diagnostics Agent",
+}
+
+
+def _role_from_instance_name(name: str) -> str:
+    """Map a SAP instance name (e.g. 'ASCS01', 'DVEBMGS00') to a role code."""
+    n = (name or "").strip().upper()
+    for prefix, role in _INSTANCE_NAME_ROLE_PREFIXES:
+        if n.startswith(prefix):
+            return role
+    return ""
+
+
+def _inst_nr_sort_key(instance_nr: str):
+    """Numeric sort for 2-digit instance numbers; 'XX'/non-numeric sort last."""
+    try:
+        return (0, int(instance_nr))
+    except (TypeError, ValueError):
+        return (1, str(instance_nr))
+
+
+def _instance_port_role(inst, stype: str) -> str:
+    """Infer a role from an instance's open ports + the node's stack.
+
+    Canonical SAP ports (SAP Help "TCP/IP Ports of All SAP Products"):
+    dispatcher 32NN, gateway 33NN / SNC 48NN, Message Server 36NN/39NN/81NN,
+    ICM 80NN/443NN, HANA SQL 3NN13/3NN15, Java HTTP 5NN00.
+    """
+    ports = set()
+    for p in (inst.ports or {}):
+        try:
+            ports.add(int(p))
+        except (TypeError, ValueError):
+            pass
+    has_disp = any(3200 <= p <= 3299 for p in ports)
+    has_gw = any((3300 <= p <= 3399) or (4800 <= p <= 4899) for p in ports)
+    has_ms = any((3600 <= p <= 3699) or (3900 <= p <= 3999)
+                 or (8100 <= p <= 8199) for p in ports)
+    has_icm = any((8000 <= p <= 8099) or (44300 <= p <= 44399) for p in ports)
+    has_hana = any(30000 <= p <= 39999 and (p % 100) in (13, 15) for p in ports)
+    has_j2ee = any(50000 <= p <= 59900 and (p - 50000) % 100 == 0 for p in ports)
+    is_java = "JAVA" in stype
+    if "WEB_DISPATCHER" in stype or "WEBDISP" in stype:
+        return "W"
+    if "HANA" in stype or has_hana:
+        return "HDB"
+    # Central Services: Message Server present, but no dispatcher and no ICM.
+    # Dual-stack ABAP+JAVA systems carry BOTH ASCS and SCS; port shape is
+    # identical for the two, so without the SAP instance name we can't tell
+    # which is which — admit ignorance (empty role, GUI falls back to the
+    # bare instance number) rather than silently defaulting every dual-stack
+    # central-services instance to SCS (#248 adversarial review, finding #2).
+    if has_ms and not has_disp and not has_icm:
+        is_abap_stack = "ABAP" in stype
+        if is_java and is_abap_stack:
+            return ""
+        return "SCS" if is_java else "ASCS"
+    # ABAP application server (a DIAG dispatcher is present).  Whether this is
+    # the Primary or an Additional app server is resolved node-wide by rank.
+    if has_disp:
+        return "PAS"
+    # Java application server.
+    if is_java and has_j2ee:
+        return "J"
+    # Standalone gateway: only a gateway port, no dispatcher / Message Server.
+    if has_gw and not has_disp and not has_ms:
+        return "G"
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -698,6 +840,13 @@ class SAPNode:
     cve_2025_31324_https: bool = False  # True if probed via HTTPS
     cve_2025_31324_evidence: str = ""   # short reason string
     cve_2025_31324_shells: list = field(default_factory=list)  # [{url, name, dropped_at}]
+    # CVE-2025-42884 — Java EP PCM admin WS unauth JNDI injection -> RCE
+    cve_2025_42884_checked: bool = False
+    cve_2025_42884_vulnerable: bool = False   # JNDI_INJECTION_LIVE (env consumed, unpatched)
+    cve_2025_42884_port: int = 0              # HTTP port the PCM admin WS answered on
+    cve_2025_42884_verdict: str = ""          # Posture verdict (JNDI_INJECTION_LIVE / PRESENT_BUT_ENV_IGNORED / …)
+    cve_2025_42884_operations: list = field(default_factory=list)  # WS ops exposed (lookup/search/list)
+    cve_2025_42884_evidence: str = ""         # short reason string
     # CVE-2020-6287 (RECON) — LM Configuration Wizard unauth user creation
     cve_2020_6287_checked: bool = False
     cve_2020_6287_vulnerable: bool = False
@@ -1166,6 +1315,31 @@ class SAPNode:
                     self.instances.append(row)
         return was
 
+    def forget_suppression(self, nr) -> bool:
+        """Issue #92 follow-up — discard the suppression record for ``nr``
+        (both the ban and the cached row) WITHOUT re-adding anything to
+        ``self.instances``.  Returns True iff ``nr`` was previously
+        suppressed.
+
+        The distinction from ``unsuppress_instance`` is deliberate: when
+        an instance was mis-attributed in the first place (e.g. a port on
+        this host that actually belongs to a different SID was folded onto
+        NN 01), the operator wants the ban cleared so a follow-up scan can
+        re-discover NN 01 from scratch, but does NOT want the stale cached
+        row brought back.  Forget is the clean escape hatch for that case.
+
+        Safe to call on a non-suppressed nr (idempotent no-op).  Like
+        unsuppress, this never touches node-level vuln scalars/flags —
+        those are shared state, never per-instance (see suppress_instance).
+        Because ``self.instances`` is untouched, no port reconcile is
+        needed either; forget changes only the suppression bookkeeping.
+        """
+        norm = self._norm_inst_nr(nr)
+        was = norm in self.suppressed_instance_nrs
+        self.suppressed_instance_nrs.discard(norm)
+        self.suppressed_instance_cache.pop(norm, None)
+        return was
+
     def prune_suppressed_instances(self) -> int:
         """Drop any InstanceInfo whose nr is currently suppressed.  Called
         after a wholesale-replace / overwrite producer path (add_node
@@ -1303,6 +1477,61 @@ class SAPNode:
             return self.credentials[0]
         return None
 
+    def recompute_instance_roles(self) -> None:
+        """Derive each instance's SAP role (instance_type / role_source) from
+        its SAP instance name when known, else from its port fingerprint + the
+        node's stack (#248).
+
+        Idempotent and purely derived — safe to call whenever instances change
+        or before serialization.  Producers never hand-set instance_type; this
+        is the single source of truth.
+        """
+        stype = (self.system_type or "").upper()
+        # SAProuter relays carry no SAP application instances / roles.
+        if "SAPROUTER" in stype:
+            for inst in self.instances:
+                inst.instance_type = ""
+                inst.role_source = ""
+            return
+        for inst in self.instances:
+            name_role = _role_from_instance_name(
+                getattr(inst, "instance_name", "") or "")
+            if name_role:
+                inst.instance_type = name_role
+                inst.role_source = "name"
+            else:
+                port_role = _instance_port_role(inst, stype)
+                inst.instance_type = port_role
+                inst.role_source = "inferred" if port_role else ""
+        # Resolve PAS vs AAS node-wide.  Rules, highest-priority first:
+        #   1. A legacy central-instance name (DVEBMGS) is ALWAYS the PAS;
+        #      every other PAS/AAS on the host becomes AAS.  (A `D` prefix
+        #      legitimately applies to either role, but DVEBMGS is the SAP
+        #      central instance — SAP imposes no ordering vs `D` instance_nrs,
+        #      so a `D00` additional app server next to `DVEBMGS01` must not
+        #      demote the central instance by a numeric-rank race (#248
+        #      adversarial review, finding #1).)
+        #   2. Otherwise the lowest-numbered app server is the PAS.
+        #   3. When the rank or the DVEBMGS override demotes a name-derived
+        #      role (e.g. `D00` named PAS → AAS because DVEBMGS exists), mark
+        #      role_source as `inferred` so the GUI tooltip stays honest
+        #      ("Additional Application Server — inferred from ports"
+        #      rather than the misleading "— from SAP instance name")
+        #      (adversarial review, finding #6).
+        app_servers = [i for i in self.instances
+                       if i.instance_type in ("PAS", "AAS")]
+        if app_servers:
+            app_servers.sort(key=lambda i: _inst_nr_sort_key(i.instance_nr))
+            dvebmgs = [i for i in app_servers
+                       if (getattr(i, "instance_name", "") or "").upper()
+                           .startswith("DVEBMGS")]
+            pas = dvebmgs[0] if dvebmgs else app_servers[0]
+            for inst in app_servers:
+                new_role = "PAS" if inst is pas else "AAS"
+                if inst.instance_type != new_role and inst.role_source == "name":
+                    inst.role_source = "inferred"
+                inst.instance_type = new_role
+
     def to_dict(self) -> dict:
         return {
             "sid": self.sid,
@@ -1350,6 +1579,12 @@ class SAPNode:
             "cve_2025_31324_https": self.cve_2025_31324_https,
             "cve_2025_31324_evidence": self.cve_2025_31324_evidence,
             "cve_2025_31324_shells": self.cve_2025_31324_shells,
+            "cve_2025_42884_checked": self.cve_2025_42884_checked,
+            "cve_2025_42884_vulnerable": self.cve_2025_42884_vulnerable,
+            "cve_2025_42884_port": self.cve_2025_42884_port,
+            "cve_2025_42884_verdict": self.cve_2025_42884_verdict,
+            "cve_2025_42884_operations": self.cve_2025_42884_operations,
+            "cve_2025_42884_evidence": self.cve_2025_42884_evidence,
             "cve_2020_6287_checked": self.cve_2020_6287_checked,
             "cve_2020_6287_vulnerable": self.cve_2020_6287_vulnerable,
             "cve_2020_6287_port": self.cve_2020_6287_port,
@@ -1504,6 +1739,12 @@ class SAPNode:
             cve_2025_31324_https=d.get("cve_2025_31324_https", False),
             cve_2025_31324_evidence=d.get("cve_2025_31324_evidence", ""),
             cve_2025_31324_shells=d.get("cve_2025_31324_shells", []),
+            cve_2025_42884_checked=d.get("cve_2025_42884_checked", False),
+            cve_2025_42884_vulnerable=d.get("cve_2025_42884_vulnerable", False),
+            cve_2025_42884_port=d.get("cve_2025_42884_port", 0),
+            cve_2025_42884_verdict=d.get("cve_2025_42884_verdict", ""),
+            cve_2025_42884_operations=d.get("cve_2025_42884_operations", []),
+            cve_2025_42884_evidence=d.get("cve_2025_42884_evidence", ""),
             cve_2020_6287_checked=d.get("cve_2020_6287_checked", False),
             cve_2020_6287_vulnerable=d.get("cve_2020_6287_vulnerable", False),
             cve_2020_6287_port=d.get("cve_2020_6287_port", 0),
@@ -2254,6 +2495,99 @@ class SCCNode:
         return cls(**clean)
 
 
+@dataclass
+class HostControlNode:
+    """SAP Host Agent / SAP(Host)Control on a host — sibling to SAPNode.
+
+    Issue #91.  The Host Agent (SAPHostControl, TCP 1128 HTTP / 1129 HTTPS)
+    is a HOST-level service: one per box, managing every SAP instance on it.
+    Historically its ports were folded onto whichever SAP SID happened to
+    share the host (the "Inst XX / 1128,1129" symptom), which mis-attributes
+    a host service to an application instance.  This entity gives it its own
+    map box so discovery, topology and vuln attribution stay honest.
+
+    Identifier: ``host`` (string).  Lives in SAPMAPState.host_control_nodes
+    keyed by host.  Deliberately NOT a SAPNode (keeps it out of state.nodes,
+    so no SAP-node iterator, menu, count, chain-BFS or deep-rescan merge
+    touches it).
+    """
+    host: str = ""                              # acts as identifier
+    ip: str = ""
+    http_port: int = 1128                       # SAPHostControl HTTP
+    https_port: int = 1129                      # SAPHostControl HTTPS
+    ports: dict = field(default_factory=dict)   # {1128: "saphost_http", 1129: "saphost_https"}
+    reachable: bool = False
+    # Enrichment from a positive GetSystemInstanceList (query_host_agent_sid).
+    version: str = ""                           # host-agent / kernel patch
+    sid_primary: str = ""                       # SID the agent fronts (informational, never a key)
+    managed_sids: list = field(default_factory=list)   # SIDs the agent reports on this host
+    linked_sids: list = field(default_factory=list)    # co-located SAPNode SIDs — drives the map edge
+    fingerprint_source: str = ""                # "scan" | "hostagent_soap" | "exploit_probe"
+    # The genuine host-agent capability SAPMAP already models: OS shell as
+    # sapadm via /SAPHostControl.CGI (os_access_type on an RFCConnection).
+    os_access_type: str = ""                    # "hostagent_sapadm" | "hostagent_generic" | ""
+    os_exec_capable: bool = False
+    pwned: bool = False
+    cves_confirmed: list = field(default_factory=list)
+    cves_suspected: list = field(default_factory=list)
+    cve_details: list = field(default_factory=list)   # [{cve, severity, headline, ref, status}, ...]
+    findings: list = field(default_factory=list)
+    credentials: list = field(default_factory=list)
+    position: Optional[tuple] = None
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "host": self.host,
+            "ip": self.ip,
+            "http_port": self.http_port,
+            "https_port": self.https_port,
+            "ports": {str(k): v for k, v in (self.ports or {}).items()},
+            "reachable": self.reachable,
+            "version": self.version,
+            "sid_primary": self.sid_primary,
+            "managed_sids": list(self.managed_sids),
+            "linked_sids": list(self.linked_sids),
+            "fingerprint_source": self.fingerprint_source,
+            "os_access_type": self.os_access_type,
+            "os_exec_capable": self.os_exec_capable,
+            "pwned": self.pwned,
+            "cves_confirmed": list(self.cves_confirmed),
+            "cves_suspected": list(self.cves_suspected),
+            "cve_details": [dict(d) for d in (self.cve_details or [])],
+            "findings": [f.to_dict() if hasattr(f, "to_dict") else f
+                         for f in self.findings],
+            "credentials": [c.to_dict() if hasattr(c, "to_dict") else c
+                            for c in self.credentials],
+            "position": list(self.position) if self.position else None,
+            "notes": self.notes,
+            "kind": "hostcontrol",
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "HostControlNode":
+        known = {f.name for f in fields(cls)}
+        clean = {k: v for k, v in (d or {}).items() if k in known}
+        if isinstance(clean.get("position"), list):
+            clean["position"] = tuple(clean["position"])
+        # Ports round-trip with string keys in JSON — restore int keys.
+        if isinstance(clean.get("ports"), dict):
+            fixed = {}
+            for k, v in clean["ports"].items():
+                try:
+                    fixed[int(k)] = v
+                except (TypeError, ValueError):
+                    fixed[k] = v
+            clean["ports"] = fixed
+        findings_d = clean.get("findings", [])
+        clean["findings"] = [Finding.from_dict(f) if isinstance(f, dict) and "severity" in f else f
+                             for f in findings_d]
+        creds_d = clean.get("credentials", [])
+        clean["credentials"] = [Credentials.from_dict(c) if isinstance(c, dict) else c
+                                for c in creds_d]
+        return cls(**clean)
+
+
 # ---------------------------------------------------------------------------
 # BTP — Subaccount + Destination
 # ---------------------------------------------------------------------------
@@ -2409,7 +2743,7 @@ _BARE_AWS_DEFAULT_HOST_RE = _re.compile(
     r'^(ec2|s3)([.-][a-z0-9.-]+)?\.amazonaws\.com$', _re.IGNORECASE)
 
 
-def _is_bare_aws_default_node(node) -> bool:
+def _is_bare_aws_default_node(node, state=None) -> bool:
     """Return True when `node` is a placeholder auto-materialised
     from one of the two SAP-shipped Type-G HTTP destinations
     (CSI_AWS_EC2, CSI_AWS_S3) that ship with every S/4 system and
@@ -2420,6 +2754,12 @@ def _is_bare_aws_default_node(node) -> bool:
     these placeholders from the map.  Called from `add_node` so we
     don't emit the misleading "New SAP system plotted" INFO
     finding for a node the operator will never see on the map.
+
+    Issue #85 force-show: when ``state`` is supplied and the node is on a
+    LOCKED host (e.g. auto-locked via the ec2/s3 whitelist seed), it is NOT
+    treated as bare — a quarantined placeholder must stay VISIBLE so the
+    operator can see what was excluded from contact.  Mirrors folding
+    ``n.locked`` into the JS twin's enrichment check.
     """
     if node is None:
         return False
@@ -2428,6 +2768,15 @@ def _is_bare_aws_default_node(node) -> bool:
     if (not _BARE_AWS_DEFAULT_HOST_RE.match(host)
             and not _BARE_AWS_DEFAULT_HOST_RE.match(ip)):
         return False
+    # A locked placeholder must stay on the map — never hide a quarantined
+    # host (issue #85).  Best-effort: only when a state is passed in.
+    if state is not None:
+        try:
+            import sapmap_lock as _lock
+            if _lock.is_locked(state, node):
+                return False
+        except Exception:
+            pass
     # If anything real has already landed on the node, it stops
     # being a "bare" default — pwn state, credentials, findings,
     # real open ports.
@@ -2536,6 +2885,48 @@ class SNCCredential:
 # SAPMAPState — full session state (serializable)
 # ---------------------------------------------------------------------------
 
+# Issue #85 — default auto-lock whitelist (editable).  Any discovered host
+# matching one of these patterns is auto-locked on discovery (excluded from
+# all further automated contact) while staying visible.  Seeded with the
+# reporter's examples: SAP's own download / support infrastructure and the
+# AWS service endpoints that shipped SAP landscapes resolve Type-G CSI
+# placeholders to — none of which are legitimate pentest targets.  Patterns
+# are dot-anchored hostnames/domains (see sapmap_lock.host_matches); operators
+# edit the live list via /api/lock_whitelist (a removed entry makes an unlock
+# permanent, since auto-lock re-locks a still-whitelisted host on rediscovery).
+DEFAULT_LOCK_WHITELIST = [
+    "notesdownloads.sap.com",
+    "documents.support.sap.com",
+    "apps.support.sap.com",
+    "s3.amazonaws.com",
+    "ec2.amazonaws.com",
+]
+
+
+# Issue #268 — characters that let an attacker-controlled identifier break
+# out of an HTML attribute or an inline-handler JS string in the GUI.  A
+# .sapmap is untrusted input; its SIDs / hosts / connection names flow into
+# ~200 render sinks across the single-page app (many of them raw ``${sid}``
+# interpolations or variable-indirected), so rather than output-encode every
+# sink we neutralise these characters once, at the load trust boundary.
+# Legitimate SAP identifiers (SIDs, hostnames, RFC/DB connection names,
+# subaccount UUIDs, regions, domains) never contain any of them, so this is a
+# no-op on real engagement data.
+_XSS_UNSAFE_IDENT = str.maketrans("", "", "'\"\\<>`\r\n\t\x00")
+
+
+def _safe_ident(v):
+    """Strip HTML/JS-breakout characters from one identifier value.
+
+    No-op on non-strings and on legitimate identifiers; see
+    ``_XSS_UNSAFE_IDENT``.  Applied by
+    :meth:`SAPMAPState._harden_imported_identifiers` to every identifier
+    field (and dict key) that reaches a GUI render sink when loading an
+    untrusted ``.sapmap``.
+    """
+    return v.translate(_XSS_UNSAFE_IDENT) if isinstance(v, str) else v
+
+
 @dataclass
 class SAPMAPState:
     """Complete SAPMAP session state — nodes, connections, tracking, config."""
@@ -2556,6 +2947,7 @@ class SAPMAPState:
     trust_relations: list = field(default_factory=list)  # [TrustRelation, ...]
     scc_nodes: dict = field(default_factory=dict)        # host -> SCCNode (Cloud Connectors)
     btp_subaccounts: dict = field(default_factory=dict)  # uuid -> BTPSubaccountNode
+    host_control_nodes: dict = field(default_factory=dict)  # host -> HostControlNode (SAP Host Agent, #91)
     scan_config: dict = field(default_factory=dict)
     # Tier 2 OPSEC settings (terminal-name spoof, etc.).  Stored as a
     # plain dict on the SAPMAPState boundary to keep import order light
@@ -2606,12 +2998,65 @@ class SAPMAPState:
     # which one is live; "" = use the operator posture.  Keyed by cred_id.
     snc_credentials: dict = field(default_factory=dict)  # cred_id -> SNCCredential
     active_snc_cred_id: str = ""
+    # Issue #85 — host-scoped lock guardrail.  A locked HOST is excluded
+    # from ALL further automated contact (scan/probe/RFC/vuln/exploit/
+    # propagate) while staying fully visible in the map/inventory/diff/
+    # report.  Host-scoped, NOT per-SID: on a shared host every node/SID on
+    # it is covered, and because the state lives here (not on a node) it
+    # survives the wholesale node-replace in add_node for free.  Enforcement
+    # + matching live in modules/core/sapmap_lock.py; this is just the
+    # persisted state.  Each record:
+    #   {host, reason, auto: bool, whitelist_pattern, locked_at, locked_by}
+    # A LIST (not a set) to carry that metadata and avoid the #92 set-
+    # rehydration dance.  Legacy .sapmap files load with an empty list
+    # (unlocked) — back-compat, no migration.
+    locked_hosts: list = field(default_factory=list)
+    # Audit trail of explicit unlock actions (issue #85).  Unlocking REQUIRES
+    # a recorded reason — team/compliance traceability, so a new operator
+    # inheriting shared state can see a protection was deliberately lifted
+    # and by whom.  Each entry: {host, reason, at, by}.
+    unlock_log: list = field(default_factory=list)
+    # Issue #85 — auto-lock whitelist: hostname / domain / CIDR patterns; a
+    # discovered host matching one is auto-locked (excluded from contact) on
+    # discovery.  Seeded with DEFAULT_LOCK_WHITELIST; editable at runtime.  A
+    # fresh state starts seeded; a loaded .sapmap honours its stored list
+    # (even an empty one — so an operator who cleared it keeps it cleared),
+    # while a legacy file WITHOUT the key is seeded on load (new protection).
+    lock_whitelist: list = field(
+        default_factory=lambda: list(DEFAULT_LOCK_WHITELIST))
+    # Issue #85 follow-up — patterns that came from the persistent global
+    # whitelist file (``states/.sapmap_lock_whitelist.json``).  Non-serialized:
+    # it's a runtime index onto the dotfile, repopulated at __post_init__ /
+    # from_dict time via ``sapmap_state.apply_global_lock_whitelist``.  Kept as
+    # a lower-cased set so remove/add can tell a global-origin pattern from a
+    # session-only one (and update the file accordingly).
+    global_lock_whitelist_patterns: set = field(
+        default_factory=set, repr=False, compare=False)
+    # Issue #85 — BTP subaccounts are identified only by a UUID (no host/IP
+    # the host matcher can key on), so a locked subaccount gets its own
+    # UUID-keyed store parallel to locked_hosts.  Each record:
+    #   {uuid, reason, locked_at, locked_by}
+    # Legacy .sapmap files without the key load unlocked.  The host whitelist
+    # does not apply here (no host to match) — subaccounts are manual-lock
+    # only; enforcement + matching live in modules/core/sapmap_lock.py.
+    locked_btp_subaccounts: list = field(default_factory=list)
     timestamp: str = ""
     version: str = "1.0"
 
     def __post_init__(self):
         if not self.timestamp:
             self.timestamp = datetime.now().isoformat()
+        # Issue #85 follow-up — fold the persistent global auto-lock
+        # whitelist into this state so a rule the operator saved on an
+        # earlier run applies on EVERY launch, independent of which .sapmap
+        # they loaded (or whether they loaded one at all).  Lazy import +
+        # swallow errors: a missing / unreadable dotfile must never block
+        # state construction (defensive, like `_auto_lock`).
+        try:
+            import sapmap_state as _state
+            _state.apply_global_lock_whitelist(self)
+        except Exception:
+            pass
 
     # -- Looted-PSE SNC client identities (issue #137) --
 
@@ -2717,6 +3162,23 @@ class SAPMAPState:
         anchor = n_ip or n_host
         return f"{node.sid}@{anchor}"
 
+    def _auto_lock(self, node) -> None:
+        """Issue #85 — auto-lock-on-discovery funnel hook.  If any of
+        ``node``'s canonical hosts matches ``lock_whitelist``, lock those
+        hosts (host-scoped, idempotent).  Called from every node-creation
+        site — ``add_node`` and the direct-write sites that bypass it
+        (``rename_node_sid``, ``materialise_type_g_target``, the gui/autopwn
+        placeholder-promotion writes) — so auto-lock also RE-locks a
+        whitelisted host that was manually unlocked, on its next discovery
+        (remove the whitelist entry to make an unlock permanent).  Lazily
+        imports the policy module and never raises: a lock failure must not
+        break node admission (defensive, like the other funnel hooks)."""
+        try:
+            import sapmap_lock as _lock
+            _lock.apply_auto_lock(self, node)
+        except Exception:
+            pass
+
     def add_node(self, node: SAPNode) -> None:
         # Resolve storage key: usually node.sid, but split same-SID
         # collisions on different physical hosts (SAP Diagnostics
@@ -2755,13 +3217,24 @@ class SAPMAPState:
             node.suppressed_instance_cache = merged_cache
             node.prune_suppressed_instances()
         self.nodes[key] = node
+        # #248 — derive per-instance SAP roles for the (re)added node so any
+        # in-memory reader (autopwn, report, scripting) sees them immediately,
+        # not only after the next serialization.  Idempotent; never fatal.
+        try:
+            node.recompute_instance_roles()
+        except Exception:
+            pass
+        # Issue #85 — auto-lock-on-discovery / auto-relock.  Runs on EVERY
+        # add_node (new or re-discovered), so a whitelisted host the operator
+        # manually unlocked re-locks on its next discovery pass.
+        self._auto_lock(node)
         if is_new:
             # Suppress the "New system plotted" finding for the two
             # SAP-shipped ec2/s3 CSI Type-G placeholders that the
             # front-end explicitly hides — otherwise the operator
             # sees an INFO ping about a system that never appears
             # on the map, which is confusing.
-            _visible_on_map = not _is_bare_aws_default_node(node)
+            _visible_on_map = not _is_bare_aws_default_node(node, self)
             if _visible_on_map:
                 try:
                     from sapmap_findings import emit_finding
@@ -2869,6 +3342,9 @@ class SAPMAPState:
         node = self.nodes.pop(old_sid)
         node.sid = new_sid
         self.nodes[new_sid] = node
+        # Issue #85 — a rename is usually a placeholder→real promotion that
+        # fills in the hostname; re-check the whitelist (idempotent).
+        self._auto_lock(node)
 
         for c in self.connections:
             if c.source_sid == old_sid:
@@ -2936,6 +3412,17 @@ class SAPMAPState:
             for row in (entry.get("locked_on") or []):
                 if row and len(row) >= 1 and row[0] == old_sid:
                     row[0] = new_sid
+
+        # SAP(Host)Control entities (#91) reference the SAP SIDs they
+        # manage by value — keep the host↔agent↔system links correct
+        # across a placeholder → real-SID rename.
+        for hc in (getattr(self, "host_control_nodes", None) or {}).values():
+            hc.linked_sids = [new_sid if s == old_sid else s
+                              for s in (hc.linked_sids or [])]
+            hc.managed_sids = [new_sid if s == old_sid else s
+                               for s in (hc.managed_sids or [])]
+            if getattr(hc, "sid_primary", "") == old_sid:
+                hc.sid_primary = new_sid
 
         return ""
 
@@ -3081,6 +3568,122 @@ class SAPMAPState:
         except Exception:
             pass
         return None
+
+    def upsert_host_control_node(self, hc) -> "HostControlNode":
+        """Add or MERGE a SAP(Host)Control entity for its host (issue #242).
+
+        A discovery pass (fast scan, SAPology deep scan, deep rescan) carries
+        only discovery fields.  Blindly doing ``host_control_nodes[host] = hc``
+        would clobber an existing entity's enrichment / exploitation state and
+        the operator's map position on the next scan — exactly the clobber the
+        separate HostControl family (#91) exists to avoid.  So merge:
+
+          * refresh/accumulate discovery fields (ports, linked/managed SIDs,
+            reachable, version, sid_primary — fill-only so a blank rescan can't
+            wipe them);
+          * NEVER overwrite pwned / CVE buckets / os-exec capability /
+            credentials / findings / position / notes from a discovery pass.
+
+        Returns the stored node (the merged existing one, or ``hc`` when new).
+        """
+        host = getattr(hc, "host", "") or ""
+        if not host:
+            return hc
+        existing = self.host_control_nodes.get(host)
+        if existing is None:
+            self.host_control_nodes[host] = hc
+            self._attach_hostcontrol_attack_findings(hc)
+            return hc
+        # Discovery fields — accumulate / fill-only.
+        for p, lbl in (getattr(hc, "ports", None) or {}).items():
+            existing.ports[p] = lbl
+        for s in (getattr(hc, "linked_sids", None) or []):
+            if s and s not in existing.linked_sids:
+                existing.linked_sids.append(s)
+        for s in (getattr(hc, "managed_sids", None) or []):
+            if s and s not in existing.managed_sids:
+                existing.managed_sids.append(s)
+        if getattr(hc, "reachable", False):
+            existing.reachable = True
+        if getattr(hc, "version", "") and not existing.version:
+            existing.version = hc.version
+        if getattr(hc, "sid_primary", "") and not existing.sid_primary:
+            existing.sid_primary = hc.sid_primary
+        if getattr(hc, "os_access_type", "") and not existing.os_access_type:
+            existing.os_access_type = hc.os_access_type
+        if getattr(hc, "fingerprint_source", "") and not existing.fingerprint_source:
+            existing.fingerprint_source = hc.fingerprint_source
+        # Carry a fresh discovery finding over if the entity had none.
+        if getattr(hc, "findings", None) and not existing.findings:
+            existing.findings = list(hc.findings)
+        self._attach_hostcontrol_attack_findings(existing)
+        return existing
+
+    def _attach_hostcontrol_attack_findings(self, hc) -> None:
+        """Attach ATT&CK-tagged findings to a Host Agent so its activity
+        shows on the ATT&CK heatmap / Navigator layer / report coverage (#91).
+
+        HostControlNodes live OUTSIDE state.nodes, so the global findings
+        bus' ``_persist_to_node`` (which resolves via ``get_node`` against
+        state.nodes) can never reach them.  These findings are therefore
+        written directly onto ``hc.findings``, deduped by name, with the
+        technique IDs resolved from the capability key so the ATT&CK /
+        compliance catalogs stay the single source of truth.  Idempotent:
+        safe to re-run on every discovery/merge pass.
+        """
+        if hc is None:
+            return
+        host = getattr(hc, "host", "") or "?"
+        try:
+            from sapmap_attack import techniques_for
+        except Exception:
+            return
+        try:
+            from sapmap_compliance import frameworks_for
+        except Exception:
+            frameworks_for = lambda _k: []   # noqa: E731
+
+        def _add(name: str, severity, capability: str) -> None:
+            for f in (hc.findings or []):
+                if getattr(f, "name", "") == name:
+                    # Already present — upgrade severity when this pass is
+                    # higher (the OS-exec finding goes HIGH -> CRITICAL once
+                    # the box is pwned), but never downgrade.  Dedup-by-name
+                    # alone would otherwise freeze the first severity.
+                    try:
+                        if int(getattr(f, "severity", 0) or 0) < int(severity):
+                            f.severity = severity
+                    except (TypeError, ValueError):
+                        pass
+                    return
+            tids = list(techniques_for(capability) or [])
+            if not tids:
+                return
+            try:
+                tags = list(frameworks_for(capability) or [])
+            except Exception:
+                tags = []
+            hc.findings.append(Finding(
+                name=name,
+                severity=severity,
+                description=f"SAP Host Agent (SAPHostControl) on {host}",
+                detail=capability,
+                attack_techniques=tids,
+                compliance_tags=tags,
+            ))
+
+        # Discovery — the Host Agent was fingerprinted on the host.
+        _add(f"SAP Host Agent discovered on {host} "
+             f"(SAPHostControl 1128/1129)",
+             Severity.INFO, "recon.hostagent_fingerprint")
+        # OS-exec capability / pwn — an OS shell as <sid>adm/sapadm owns
+        # every co-located SAP instance on the box.
+        if getattr(hc, "os_exec_capable", False) or getattr(hc, "pwned", False):
+            sev = (Severity.CRITICAL if getattr(hc, "pwned", False)
+                   else Severity.HIGH)
+            _add(f"SAP Host Agent OS-exec (sapadm) on {host} "
+                 f"— owns every co-located SAP system",
+                 sev, "exploit.hostagent_osexec")
 
     def dedupe_scc_nodes(self) -> list:
         """Collapse duplicate SCC nodes that reference the same host
@@ -3360,6 +3963,11 @@ class SAPMAPState:
         else:
             placeholder.discovered_via_rfc_g = True
         self.nodes[sid] = placeholder
+        # Issue #85 — Type-G / BTP destination targets are exactly where the
+        # whitelist's cloud examples (s3/ec2.amazonaws.com) materialise as
+        # placeholder nodes; this direct write bypasses add_node, so auto-lock
+        # here or they would never be gated.
+        self._auto_lock(placeholder)
         conn.target_sid = sid
         conn.target_host = "" if is_ip else host
         conn.target_ip = host if is_ip else ""
@@ -3827,6 +4435,11 @@ class SAPMAPState:
                         if getattr(s, "pwned", False))
         btp_pwned = sum(1 for b in (self.btp_subaccounts or {}).values()
                          if getattr(b, "pwned", False))
+        # SAP(Host)Control entities (#91) are their own map boxes / ⚡
+        # candidates, so they count as "systems" for the status-bar to
+        # match what the operator sees — same treatment as SCC/BTP.
+        hostctrl_pwned = sum(1 for h in (self.host_control_nodes or {}).values()
+                             if getattr(h, "pwned", False))
         dbcon_edges_total = sum(
             len(getattr(n, "dbcon_edges", None) or [])
             for n in self.nodes.values())
@@ -3839,7 +4452,7 @@ class SAPMAPState:
         # counting them here would make the status-bar disagree
         # with what the operator sees ("14 systems" vs "I count 12").
         visible_sap_nodes = [n for n in self.nodes.values()
-                              if not _is_bare_aws_default_node(n)]
+                              if not _is_bare_aws_default_node(n, self)]
         # SAProuter nodes already live in self.nodes (SAPNode with
         # .saprouter set), so they are counted via len(self.nodes).
         # SCCs, BTP subaccounts, and DBCON edges are tracked
@@ -3851,10 +4464,11 @@ class SAPMAPState:
             "systems": (len(visible_sap_nodes)
                         + len(self.scc_nodes)
                         + len(self.btp_subaccounts or {})
+                        + len(self.host_control_nodes or {})
                         + dbcon_edges_total),
             "connections": len(self.connections),
             "pwned": (sum(1 for n in visible_sap_nodes if n.pwned)
-                      + scc_pwned + btp_pwned + dbcon_pwned),
+                      + scc_pwned + btp_pwned + hostctrl_pwned + dbcon_pwned),
             "users_created": len(self.created_users),
             "production_systems": sum(1 for n in self.nodes.values() if n.is_production),
             "critical_connections": sum(1 for c in self.connections
@@ -3864,6 +4478,16 @@ class SAPMAPState:
     # -- Serialization --
 
     def to_dict(self) -> dict:
+        # #248 — refresh each node's derived instance roles before serializing.
+        # to_dict() is the single chokepoint for both the map payload
+        # (get_state_dict) and the on-disk .sapmap, so recomputing here keeps
+        # roles current no matter which producer last touched the instances.
+        # Purely derived + idempotent; never fails serialization.
+        for _node in self.nodes.values():
+            try:
+                _node.recompute_instance_roles()
+            except Exception:
+                pass
         return {
             "version": self.version,
             "timestamp": self.timestamp,
@@ -3882,6 +4506,9 @@ class SAPMAPState:
             "btp_subaccounts": {
                 u: n.to_dict() for u, n in self.btp_subaccounts.items()
             },
+            "host_control_nodes": {
+                h: n.to_dict() for h, n in self.host_control_nodes.items()
+            },
             "spray_attempts_counter": dict(self.spray_attempts_counter or {}),
             "pwspray_locked_users": dict(self.pwspray_locked_users or {}),
             "spray_runs": list(self.spray_runs or []),
@@ -3893,6 +4520,12 @@ class SAPMAPState:
                 cid: c.to_dict() for cid, c in self.snc_credentials.items()
             },
             "active_snc_cred_id": self.active_snc_cred_id,
+            # Issue #85 — host-scoped lock guardrail state.
+            "locked_hosts": [dict(r) for r in (self.locked_hosts or [])],
+            "unlock_log": [dict(r) for r in (self.unlock_log or [])],
+            "lock_whitelist": [str(p) for p in (self.lock_whitelist or [])],
+            "locked_btp_subaccounts": [
+                dict(r) for r in (self.locked_btp_subaccounts or [])],
         }
 
     @classmethod
@@ -3924,6 +4557,13 @@ class SAPMAPState:
         state.dedupe_scc_nodes()
         for uuid, sub_d in d.get("btp_subaccounts", {}).items():
             state.btp_subaccounts[uuid] = BTPSubaccountNode.from_dict(sub_d)
+        # SAP(Host)Control entities (#91).  Host-keyed, so the dict itself
+        # dedupes; no alias-fold pass needed (the builder is idempotent per
+        # host).  Old .sapmap files simply have no such key and load with an
+        # empty dict — the mis-attributed 'XX' row stays on the SAP node
+        # until the next scan splits it out (back-compat: no load migration).
+        for host, hc_d in (d.get("host_control_nodes", {}) or {}).items():
+            state.host_control_nodes[host] = HostControlNode.from_dict(hc_d)
         state.spray_attempts_counter = dict(
             d.get("spray_attempts_counter", {}))
         state.pwspray_locked_users = dict(
@@ -3936,6 +4576,34 @@ class SAPMAPState:
         for cid, cred_d in (d.get("snc_credentials", {}) or {}).items():
             state.snc_credentials[cid] = SNCCredential.from_dict(cred_d)
         state.active_snc_cred_id = str(d.get("active_snc_cred_id", "") or "")
+        # Issue #85 — host-scoped lock guardrail.  Legacy files without the
+        # key load unlocked (empty lists); each record is a plain dict.
+        state.locked_hosts = [dict(r) for r in (d.get("locked_hosts") or [])
+                              if isinstance(r, dict)]
+        state.unlock_log = [dict(r) for r in (d.get("unlock_log") or [])
+                            if isinstance(r, dict)]
+        # Auto-lock whitelist (issue #85): a stored list is honoured verbatim
+        # (an empty [] means the operator cleared it — keep it cleared); a
+        # legacy file that predates the feature (key ABSENT) keeps the fresh
+        # seed the dataclass default already put on `state`.
+        if "lock_whitelist" in d:
+            state.lock_whitelist = [str(p).strip()
+                                    for p in (d.get("lock_whitelist") or [])
+                                    if str(p).strip()]
+            # Follow-up: __post_init__ already merged the persistent global
+            # whitelist into state.lock_whitelist, but the per-state list we
+            # just assigned has overwritten it.  Re-apply so the operator's
+            # permanent rules survive loading an older engagement's state —
+            # the whole point of this follow-up.  The meta set keeps the
+            # earlier pattern list intact across the re-apply.
+            try:
+                import sapmap_state as _state
+                _state.apply_global_lock_whitelist(state)
+            except Exception:
+                pass
+        state.locked_btp_subaccounts = [
+            dict(r) for r in (d.get("locked_btp_subaccounts") or [])
+            if isinstance(r, dict)]
         # One-shot dedup pass: fold FQDN-keyed placeholder BTP nodes
         # (from earlier materialise_type_g_target runs) into any
         # real-UUID node that shares the same subdomain.  Handles
@@ -3943,7 +4611,68 @@ class SAPMAPState:
         # wired into the mint/harvest sites — otherwise the operator
         # would see the duplicate cloud until they re-ran harvest.
         state._dedupe_btp_subaccounts_by_subdomain()
+        # Issue #268 — final pass: neutralise HTML/JS-breakout characters in
+        # every identifier that reaches a GUI render sink.  Runs LAST so it
+        # also covers objects produced by the dedupe/fold passes above.
+        cls._harden_imported_identifiers(state)
         return state
+
+    @staticmethod
+    def _harden_imported_identifiers(state) -> None:
+        """Strip HTML/JS-breakout characters (issue #268) from the identifier
+        fields — and dict keys — of a freshly-loaded state, so a crafted
+        ``.sapmap`` cannot inject script through any of the single-page app's
+        render sinks (node map, detail panels, DBCON/TMS/SCC/BTP tables).
+
+        This is the input-side containment that closes the whole XSS class at
+        the trust boundary, independent of how many output sinks exist or how
+        they quote their values.  It only ever strips the unsafe characters
+        (see :data:`_XSS_UNSAFE_IDENT`); legitimate identifiers are untouched,
+        so cross-references stay consistent (a reference field gets the same
+        deterministic transform as the key it points at).
+        """
+        def clean(obj, *attrs):
+            for a in attrs:
+                v = getattr(obj, a, None)
+                if isinstance(v, str):
+                    setattr(obj, a, _safe_ident(v))
+
+        # --- SAP nodes (re-key by sanitised sid) ---
+        new_nodes = {}
+        for node in state.nodes.values():
+            clean(node, "sid", "hostname", "ip", "reported_ip")
+            for inst in getattr(node, "instances", []) or []:
+                clean(inst, "hostname", "ip")
+            for e in getattr(node, "dbcon_edges", []) or []:
+                clean(e, "source_sid", "con_name", "host", "target_sid")
+            for t in getattr(node, "tms_destinations", []) or []:
+                clean(t, "source_sid", "target_sid", "target_host", "domain")
+            new_nodes[node.sid] = node
+        state.nodes = new_nodes
+
+        # --- state-level RFC connections ---
+        for c in state.connections or []:
+            clean(c, "source_sid", "source_host", "destination_name",
+                  "target_sid", "target_host", "sid")
+
+        # --- trust edges (rendered in the trust detail) ---
+        for r in getattr(state, "trust_relations", []) or []:
+            clean(r, "trusting_sid", "issuer_sid", "source_sid")
+
+        # --- SCC cloud connectors (re-key by sanitised host) ---
+        state.scc_nodes = {
+            (clean(sn, "host", "ha_shadow_host") or sn.host): sn
+            for sn in state.scc_nodes.values()}
+
+        # --- BTP subaccounts (re-key by sanitised uuid) ---
+        state.btp_subaccounts = {
+            (clean(sub, "uuid", "display_name", "region", "subdomain") or sub.uuid): sub
+            for sub in state.btp_subaccounts.values()}
+
+        # --- SAP(Host)Control agents (re-key by sanitised host) ---
+        state.host_control_nodes = {
+            (clean(hc, "host") or hc.host): hc
+            for hc in state.host_control_nodes.values()}
 
     def _dedupe_btp_subaccounts_by_subdomain(self) -> int:
         """Sweep btp_subaccounts and fold duplicates that share a
