@@ -153,6 +153,47 @@ CATALOG: Dict[str, Remediation] = {
         severity_if_delayed="CRITICAL",
     ),
 
+    "exploit.hostagent_osexec": Remediation(
+        fix_summary=(
+            "Patch the SAP Host Agent and restrict SAPHostControl "
+            "(1128/1129) to the trusted management network"
+        ),
+        fix_steps=[
+            "Upgrade the SAP Host Agent (saphostexec) to the current "
+            "patch level — command-injection / privilege issues in "
+            "SAPHostControl and SAPHostControl.CGI are fixed in recent "
+            "Host Agent patches, which ship and update independently of "
+            "the SAP kernel.",
+            "Firewall TCP 1128 (HTTP) and 1129 (HTTPS) so the Host Agent "
+            "is reachable only from the administrative/management network "
+            "— never from a client/user VLAN or an internet-facing "
+            "segment.",
+            "Enforce authenticated + TLS SAPHostControl: require "
+            "authenticated SOAP/HTTP operations, disable unauthenticated "
+            "monitoring operations, and prefer the HTTPS (1129) endpoint "
+            "with a valid certificate.",
+            "Review /usr/sap/hostctrl/exe logs and the OS command history "
+            "of sapadm / <sid>adm for prior unauthorised SAPHostControl.CGI "
+            "command execution during the exposure window; rotate any "
+            "credentials reachable from the sapadm / <sid>adm OS account.",
+        ],
+        verification=[
+            "From an untrusted host confirm 1128/1129 are filtered "
+            "(connection refused/timeout) — only management hosts may "
+            "reach the Host Agent.",
+            "Confirm the Host Agent version (saphostexec -version) is at "
+            "or above the current patch, then re-run SAPMAP discovery and "
+            "confirm the Host Agent OS-exec capability no longer verifies.",
+        ],
+        refs=[
+            _attack("T1190"),
+            _attack("T1059"),
+        ],
+        requires_restart=False,   # saphostexec -restart is independent
+        effort_minutes=40,
+        severity_if_delayed="CRITICAL",
+    ),
+
     "exploit.ms_betrusted": Remediation(
         fix_summary=(
             "Firewall the Message Server internal port (39NN), enforce "
@@ -272,6 +313,45 @@ CATALOG: Dict[str, Remediation] = {
             _cve("CVE-2025-31324"),
             _attack("T1190"),
             _attack("T1505.003"),
+        ],
+        requires_restart=True,    # AS Java patch restart
+        effort_minutes=120,
+        severity_if_delayed="CRITICAL",
+    ),
+    "exploit.cve_2025_42884": Remediation(
+        fix_summary=(
+            "Patch the EP PCM admin WS JNDI injection; block the endpoint; "
+            "restrict outbound RMI/LDAP from AS Java hosts"
+        ),
+        fix_steps=[
+            "Apply SAP Security Note 3660969 — it stops callers from setting the "
+            "JNDI environment on the PCM admin web service (the root fix) — and "
+            "the companion Note 3660659 (jdk.serialFilter deserialization "
+            "blocklist, defence in depth).",
+            "If the PCM admin WS is not needed externally, block "
+            "/DefaultService_PcmSi/ at the Web Dispatcher / reverse proxy, or "
+            "SICF-deactivate it.",
+            "Restrict OUTBOUND traffic from AS Java hosts (no arbitrary RMI/LDAP "
+            "egress) — this breaks the gadget-delivery leg even on an unpatched "
+            "node.",
+            "CISA KEV (actively exploited): run a compromise assessment — look for "
+            "AS Java outbound RMI/JRMP (1099) or LDAP connections and unexpected "
+            "child processes of the Java node running as <sid>adm.",
+        ],
+        verification=[
+            "Re-run SAPMAP → Check All CVE-2025-42884.  The verdict must move from "
+            "JNDI_INJECTION_LIVE to PRESENT_BUT_ENV_IGNORED (env no longer "
+            "honoured) or the endpoint must stop responding unauthenticated.",
+            "Confirm the detector's timing oracle no longer shows a "
+            "control-vs-closed-port differential (the server no longer dials an "
+            "attacker-directed socket from new InitialContext(env)).",
+        ],
+        refs=[
+            _note(3660969),
+            _note(3660659),
+            _cve("CVE-2025-42884"),
+            _attack("T1190"),
+            _attack("T1059"),
         ],
         requires_restart=True,    # AS Java patch restart
         effort_minutes=120,

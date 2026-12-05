@@ -21,7 +21,8 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from sapmap_models import SAPNode, InstanceInfo, Finding, Severity, SCCNode
+from sapmap_models import (SAPNode, InstanceInfo, Finding, Severity, SCCNode,
+                           HostControlNode)
 from sapmap_config import (
     DEFAULT_INSTANCE_RANGE, DEFAULT_THREADS, DEFAULT_TIMEOUT,
     FAST_SCAN_PORT_PATTERNS, WELL_KNOWN_WD_PORTS,
@@ -232,6 +233,104 @@ def parse_targets(target_str: str) -> list:
             logger.error(f"Could not resolve hostname: {target_str}")
 
     return targets
+
+
+# ---------------------------------------------------------------------------
+# Issue #85 — pre-scan lock/whitelist filter
+# ---------------------------------------------------------------------------
+# A locked host (or a host matching the auto-lock whitelist) must be excluded
+# from scanning BEFORE any packet leaves — this is the only layer that can
+# stop first-contact / a CIDR re-scan of a host for which no node exists yet
+# (the node-creation funnel's apply_auto_lock only fires once a node is made).
+# Two stages are needed because parse_targets resolves a hostname to an IP and
+# DISCARDS the hostname, so a hostname/domain whitelist entry would never get
+# a chance to match post-resolution.
+
+def _iter_target_atoms(target_str: str):
+    """Yield raw target atoms (``@file`` and comma expanded) WITHOUT resolving
+    hostnames or expanding CIDR/ranges, so a per-atom whitelist check sees the
+    original hostname/domain the operator typed."""
+    s = (target_str or "").strip()
+    if not s:
+        return
+    if s.startswith("@") or os.path.isfile(s):
+        fp = s.lstrip("@")
+        try:
+            with open(fp, "r") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        yield from _iter_target_atoms(line)
+        except Exception:
+            pass
+        return
+    if "," in s:
+        for part in s.split(","):
+            yield from _iter_target_atoms(part.strip())
+        return
+    yield s
+
+
+def _atom_is_literal_host(atom: str) -> bool:
+    """True if ``atom`` is a single hostname/domain — not an IP, CIDR, or IP
+    range — i.e. the shape a hostname/domain whitelist entry can match before
+    DNS resolution throws the hostname away."""
+    a = (atom or "").strip()
+    if not a or "/" in a:
+        return False
+    if "-" in a and not a.startswith("-"):
+        left = a.split("-")[0].strip()
+        try:
+            ipaddress.ip_address(left)
+            return False          # IP range like 10.0.0.1-254
+        except ValueError:
+            pass                  # hostnames contain hyphens too — fall through
+    try:
+        ipaddress.ip_address(a)
+        return False              # bare IP
+    except ValueError:
+        return True               # hostname / domain
+
+
+def filter_scan_targets(target_str: str, state):
+    """Expand ``target_str`` to scannable IPs, EXCLUDING any target covered by
+    a lock record or the auto-lock whitelist (issue #85).
+
+    Returns ``(allowed_ips, skipped)`` where ``skipped`` is a list of
+    ``(target_or_ip, reason)`` with reason ``'locked'`` or ``'whitelist'``.
+    With ``state`` None (or the policy module unavailable) it behaves exactly
+    like iterating ``parse_targets`` — no filtering, full back-compat."""
+    try:
+        import sapmap_lock as _lock
+    except Exception:
+        _lock = None
+    enabled = _lock is not None and state is not None
+    # A bare IP can only be excluded by an IP/CIDR rule; when none exist (the
+    # common case — the shipped whitelist seed is all hostnames), skip the
+    # per-IP check so a large-CIDR sweep isn't paying to parse every host
+    # against patterns that can't match it.
+    ip_stage = enabled and _lock.has_ip_scoped_rules(state)
+    allowed, skipped = [], []
+    for atom in _iter_target_atoms(target_str):
+        # Stage 1 — literal hostname/domain, before resolution.
+        if enabled and _atom_is_literal_host(atom):
+            if _lock.is_host_locked(state, atom):
+                skipped.append((atom, "locked"))
+                continue
+            if _lock.whitelist_match(state, atom):
+                skipped.append((atom, "whitelist"))
+                continue
+        # Stage 2 — resolved / expanded IPs.
+        for ip in parse_targets(atom):
+            if ip_stage:
+                if _lock.is_host_locked(state, ip):
+                    skipped.append((ip, "locked"))
+                    continue
+                if _lock.whitelist_match(state, ip):
+                    skipped.append((ip, "whitelist"))
+                    continue
+            allowed.append(ip)
+    return allowed, skipped
 
 
 # ---------------------------------------------------------------------------
@@ -1100,12 +1199,21 @@ def _build_port_list(instance_range, include_hana=False, skip_non_sap=True):
                 ports.append((port, "saprouter", "99"))
                 continue
             ports.append((port, svc_name, inst_str))
-        # HANA SQL ports: 3XX13 (SystemDB) and 3XX15 (first tenant)
+        # HANA SQL ports (issue #249):
+        #   3NN13 = SystemDB (MDC) — the system-database SQL endpoint.
+        #           On a single-container install the port is not used.
+        #   3NN15 = single-container indexserver — the per-host index-
+        #           server's SQL endpoint on a single-container install
+        #           (or the MDC compat endpoint).  This is NOT a tenant
+        #           port: true MDC tenant SQL ports are DYNAMIC (3NN41+,
+        #           assigned by HANA, readable via M_SERVICES) and
+        #           cannot be computed from the instance number — see
+        #           ``sap_port_scheme.hana_indexserver``.
         if include_hana:
             hana_sysdb = 30000 + inst_nr * 100 + 13
-            hana_tenant = 30000 + inst_nr * 100 + 15
+            hana_indexserver = 30000 + inst_nr * 100 + 15
             ports.append((hana_sysdb, "hana_sql", inst_str))
-            ports.append((hana_tenant, "hana_sql", inst_str))
+            ports.append((hana_indexserver, "hana_sql", inst_str))
     return ports
 
 
@@ -1538,6 +1646,11 @@ def fast_scan_host(host: str, instance_range: tuple = DEFAULT_INSTANCE_RANGE,
             # may not echo the signature but stay tagged as gateway_snc.
             pass2_ports.append((4800 + inst_nr, "gateway_snc", inst_str))
             pass2_ports.append((3900 + inst_nr, "ms_internal", inst_str))  # betrusted
+            # HANA SQL:
+            #   3NN13 = SystemDB (MDC) / single-container indexserver mirror
+            #   3NN15 = single-container indexserver (NOT a tenant port —
+            #           see sap_port_scheme.hana_indexserver; MDC tenant
+            #           SQL ports 3NN41+ are DYNAMIC, read via M_SERVICES)
             pass2_ports.append((30000 + inst_nr * 100 + 13, "hana_sql", inst_str))
             pass2_ports.append((30000 + inst_nr * 100 + 15, "hana_sql", inst_str))
             # Java HTTP / HTTPS dispatcher ports (icm) — by SAP convention
@@ -1545,10 +1658,31 @@ def fast_scan_host(host: str, instance_range: tuple = DEFAULT_INSTANCE_RANGE,
             # SAPControl is firewalled or refuses GetInstanceProperties.
             pass2_ports.append((50000 + inst_nr * 100,     "java_http",  inst_str))
             pass2_ports.append((50000 + inst_nr * 100 + 1, "java_https", inst_str))
+            # AS-Java P4 (5NN04, SAP Note 889188) — a strong Java
+            # fingerprint: ABAP instances do not open P4, so a hit on
+            # 5NN04 alone is enough to classify the instance as Java.
+            # Service token matches the SAProuter-indirect scanner's
+            # "java_p4" for back-compat; the canonical name in
+            # ``sap_port_scheme`` is "p4".  Issue #249.
+            pass2_ports.append((50000 + inst_nr * 100 + 4, "java_p4", inst_str))
+            # sapstartsrv HTTPS (5NN14, SAP Note 1014480) — the HTTPS
+            # side of SAPControl SOAP.  The HTTP side (5NN13) is already
+            # swept in Pass 1's quick probe; adding the HTTPS variant
+            # here catches SAPControl listeners that reject the HTTP
+            # probe when ``service/https/enable=1``.  Issue #249.
+            pass2_ports.append((50000 + inst_nr * 100 + 14, "sapstartsrv_s", inst_str))
+            # Enqueue Replication (5NN16, SAP Note 1552925) — the ERS
+            # replica's catch-up stream from the standalone enqueue
+            # server.  Only meaningful on hosts that run an ERS
+            # instance, but the per-instance cost is one extra probe
+            # so we do it for every discovered instance rather than
+            # gating on the (not-yet-known) role.  Issue #249.
+            pass2_ports.append((50000 + inst_nr * 100 + 16, "ers_repl", inst_str))
 
         print(f"[*] {host}: Pass 2: scanning {len(pass2_ports)} ports "
               f"(gateway 33XX, gateway SNC 48XX, HANA 3XX13/3XX15, "
-              f"Java 5NN00/01) for {len(found_instances)} instance(s) ...")
+              f"Java 5NN00/01/04, sapstartsrv HTTPS 5NN14, ERS 5NN16) "
+              f"for {len(found_instances)} instance(s) ...")
         t0 = time.time()
         hits2 = _do_scan(pass2_ports, label="Pass 2")
         if not _cancelled():
@@ -2687,32 +2821,44 @@ def check_cve_2025_31324(node: SAPNode, timeout: float = 10.0) -> bool:
                      "skipping CVE-2025-31324")
         return False
 
-    host = node.ip or node.hostname
-    if not host:
+    node_host_fallback = node.ip or node.hostname
+    if not node_host_fallback and not (node.instances or []):
         return False
 
     node.cve_2025_31324_checked = True
 
-    # Candidate HTTP ports: 50000 + nn*100 (plain), 50000 + nn*100 + 1 (HTTPS).
-    # Prefer ports already known to be open.
-    candidates = []
+    # Issue #255 — candidates carry the host of the INSTANCE that owns the
+    # derived port (not a single node-level host), so on a multi-host node
+    # 5NN00/5NN01 are probed at the real app-server box instead of the MS
+    # host that doesn't run AS-Java.  Shape: (host, port, use_https).  The
+    # no-instance fallback legitimately falls back to node-level host.
+    from sapmap_exploit import _inst_host
+    candidates = []  # (host, port, use_https)
+    seen = set()     # dedup on (host, port, use_https)
     for inst in node.instances:
         try:
             nr = int(inst.instance_nr)
         except (ValueError, TypeError):
             continue
+        inst_host = _inst_host(inst, node)
+        if not inst_host:
+            continue
         base = 50000 + nr * 100
         for p, use_https in [(base, False), (base + 1, True)]:
-            if p in inst.ports or (p, use_https) not in candidates:
-                candidates.append((p, use_https))
+            key = (inst_host, p, use_https)
+            if p in (inst.ports or {}) or key not in seen:
+                seen.add(key)
+                candidates.append(key)
     if not candidates:
-        # No instances known — probe common Java ports as a last resort.
-        for nr in (0, 1, 2, 3):
-            base = 50000 + nr * 100
-            candidates.append((base, False))
-            candidates.append((base + 1, True))
+        # No instances known — probe common Java ports as a last resort
+        # at the node-level host.
+        if node_host_fallback:
+            for nr in (0, 1, 2, 3):
+                base = 50000 + nr * 100
+                candidates.append((node_host_fallback, base, False))
+                candidates.append((node_host_fallback, base + 1, True))
 
-    for port, use_https in candidates:
+    for host, port, use_https in candidates:
         try:
             import sapmap_stop
             if sapmap_stop.is_stop_requested():
@@ -2731,6 +2877,13 @@ def check_cve_2025_31324(node: SAPNode, timeout: float = 10.0) -> bool:
             node.cve_2025_31324_port = port
             node.cve_2025_31324_https = use_https
             node.cve_2025_31324_evidence = r.get("evidence", "")
+            # Issue #255 — stamp the confirmed port onto the OWNING
+            # instance (by matching host) so downstream helpers that
+            # look up the host for a CVE-recorded port find it on the
+            # right instance instead of falling back to node.ip.  No-op
+            # on the no-instance fallback (host is node-level).
+            from sapmap_exploit import _mark_java_http_port
+            _mark_java_http_port(node, port, host=host)
             logger.info(f"{node.sid}: VULNERABLE to CVE-2025-31324 on port {port}")
             emit_finding(
                 "CRITICAL", node.sid,
@@ -2771,6 +2924,126 @@ def check_cve_2025_31324(node: SAPNode, timeout: float = 10.0) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# CVE-2025-42884 — EP PCM admin WS unauth JNDI injection → deserialization RCE
+# ---------------------------------------------------------------------------
+
+def check_cve_2025_42884(node: SAPNode, timeout: float = 20.0) -> bool:
+    """Probe Java HTTP ports for CVE-2025-42884 (EP PCM admin WS JNDI injection).
+
+    Non-destructive: runs the module's WSDL + JNDI timing-oracle detector, which
+    sends only benign SOAP calls and loopback latency probes (no serialized
+    object).  Java / double-stack only — returns False immediately for pure-ABAP
+    systems where the Enterprise Portal is not hosted.
+
+    Updates:
+      node.cve_2025_42884_checked     — set True after any probe attempt
+      node.cve_2025_42884_vulnerable  — True on JNDI_INJECTION_LIVE (env consumed)
+      node.cve_2025_42884_port        — HTTP port the PCM admin WS answered on
+      node.cve_2025_42884_verdict     — Posture verdict
+      node.cve_2025_42884_operations  — WS ops exposed (lookup/search/list)
+      node.cve_2025_42884_evidence    — short reason string
+
+    Returns True iff the injection is live (unpatched).
+    """
+    try:
+        from sap_cve_2025_42884 import detect_42884 as _probe
+    except ImportError:
+        logger.warning("sap_cve_2025_42884 not available — skipping")
+        return False
+
+    sys_type = (node.system_type or "").upper()
+    if not sys_type:
+        logger.debug(f"{node.sid}: system_type unknown, skipping CVE-2025-42884 probe")
+        return False
+    if "JAVA" not in sys_type:
+        logger.debug(f"{node.sid}: not a Java stack ({sys_type}) — "
+                     "skipping CVE-2025-42884")
+        return False
+
+    host = node.ip or node.hostname
+    if not host:
+        return False
+
+    node.cve_2025_42884_checked = True
+
+    # Candidate AS Java HTTP ports: 50000 + nn*100 (the PCM admin WS rides the
+    # instance HTTP port, e.g. 50200 for J02).  Prefer known-open ports.
+    candidates = []
+    for inst in node.instances:
+        try:
+            nr = int(inst.instance_nr)
+        except (ValueError, TypeError):
+            continue
+        p = 50000 + nr * 100
+        if p not in candidates:
+            candidates.append(p)
+    if not candidates:
+        for nr in (0, 1, 2, 3):
+            p = 50000 + nr * 100
+            if p not in candidates:
+                candidates.append(p)
+
+    for port in candidates:
+        try:
+            import sapmap_stop
+            if sapmap_stop.is_stop_requested():
+                return False
+        except ImportError:
+            pass
+        if not _scan_port(host, port, timeout=2.0):
+            continue
+        logger.info(f"{node.sid}: probing {host}:{port} for CVE-2025-42884")
+        p = _probe(host, port, timeout=timeout)
+        if not p.reachable:
+            continue
+        # Record whatever the detector found so the GUI can show the reason even
+        # when not vulnerable (e.g. patched → PRESENT_BUT_ENV_IGNORED).
+        node.cve_2025_42884_port = port
+        node.cve_2025_42884_verdict = p.verdict
+        node.cve_2025_42884_operations = list(p.operations or [])
+        node.cve_2025_42884_evidence = p.detail
+        if p.verdict == "JNDI_INJECTION_LIVE":
+            node.cve_2025_42884_vulnerable = True
+            logger.info(f"{node.sid}: VULNERABLE to CVE-2025-42884 on port {port}")
+            emit_finding(
+                "CRITICAL", node.sid,
+                f"CVE-2025-42884 EP PCM JNDI injection (unauth) on port {port}",
+                cve="CVE-2025-42884",
+                attack_capability="exploit.cve_2025_42884",
+            )
+            if not any(f.name.startswith("CVE-2025-42884") for f in node.findings):
+                node.findings.append(Finding(
+                    name="CVE-2025-42884 — EP PCM admin WS JNDI injection RCE",
+                    severity=Severity.CRITICAL,
+                    attack_techniques=_attack_for("exploit.cve_2025_42884"),
+                    description=(
+                        "SAP NetWeaver AS Java Enterprise Portal exposes the PCM "
+                        "admin SOAP web service (DefaultService_PcmSi) without "
+                        "authentication.  Its lookup/search/list operations copy a "
+                        "caller-controlled JNDI 'env' verbatim into "
+                        "new InitialContext(env), so an attacker-set "
+                        "java.naming.provider.url (rmi://attacker) turns the node "
+                        "into an RMI client whose lookup return is deserialised "
+                        "before any type check — arbitrary OS command execution as "
+                        "the AS Java service user (same SAP-SDO gadget family as "
+                        "CVE-2025-31324)."
+                    ),
+                    remediation=(
+                        "Apply SAP Security Note 3660969 (stops callers setting the "
+                        "JNDI environment) and companion 3660659 (serialFilter). "
+                        "Block /DefaultService_PcmSi/ at the Web Dispatcher if not "
+                        "needed; restrict outbound RMI/LDAP from AS Java hosts. "
+                        "CISA KEV — actively exploited."
+                    ),
+                    detail=f"Port {port} · ops={','.join(p.operations or [])} · {p.detail}",
+                ))
+                node.has_critical_finding = True
+            return True
+
+    return False
+
+
+# ---------------------------------------------------------------------------
 # CVE-2020-6287 (RECON) — LM Configuration Wizard unauth user creation
 # ---------------------------------------------------------------------------
 
@@ -2792,28 +3065,35 @@ def check_cve_2020_6287(node: SAPNode, timeout: float = 10.0) -> bool:
     if "JAVA" not in sys_type:
         return False
 
-    host = node.ip or node.hostname
-    if not host:
+    node_host_fallback = node.ip or node.hostname
+    if not node_host_fallback and not (node.instances or []):
         return False
 
     node.cve_2020_6287_checked = True
 
-    candidates = []
+    # Issue #255 — candidates carry the owning instance's host so a
+    # multi-host node probes the real Java box; no-instance fallback
+    # correctly stays node-level.
+    from sapmap_exploit import _inst_host
+    candidates = []  # (host, port, use_https)
     for inst in node.instances:
         try:
             nr = int(inst.instance_nr)
         except (ValueError, TypeError):
             continue
+        inst_host = _inst_host(inst, node)
+        if not inst_host:
+            continue
         base = 50000 + nr * 100
         for p, use_https in [(base, False), (base + 1, True)]:
-            candidates.append((p, use_https))
-    if not candidates:
+            candidates.append((inst_host, p, use_https))
+    if not candidates and node_host_fallback:
         for nr in (0, 1, 2, 3):
             base = 50000 + nr * 100
-            candidates.append((base, False))
-            candidates.append((base + 1, True))
+            candidates.append((node_host_fallback, base, False))
+            candidates.append((node_host_fallback, base + 1, True))
 
-    for port, use_https in candidates:
+    for host, port, use_https in candidates:
         try:
             import sapmap_stop
             if sapmap_stop.is_stop_requested():
@@ -2830,6 +3110,10 @@ def check_cve_2020_6287(node: SAPNode, timeout: float = 10.0) -> bool:
             node.cve_2020_6287_port = port
             node.cve_2020_6287_https = use_https
             node.cve_2020_6287_evidence = r.get("evidence", "")
+            # Issue #255 — stamp onto the owning instance (match by host)
+            # so _host_for_port downstream finds the right box, not node.ip.
+            from sapmap_exploit import _mark_java_http_port
+            _mark_java_http_port(node, port, host=host)
             emit_finding(
                 "CRITICAL", node.sid,
                 f"CVE-2020-6287 RECON unauth admin-user creation on port {port}",
@@ -2899,16 +3183,20 @@ def check_cve_2022_22536(node: SAPNode, timeout: float = 12.0,
         logger.warning("sap_cve_2022_22536 not available — skipping")
         return False
 
-    host = node.ip or node.hostname
-    if not host:
-        return False
+    node_host_fallback = node.ip or node.hostname
 
-    # Build the list of (port, https) candidates to probe.  Prefer ports
-    # we already know are ICM HTTP (set by SAPControl during fingerprint
-    # or by enrich_system_info()); fall back to standard 8000+NN / 5XX00
-    # defaults when nothing better is known.
-    candidates = []
+    # Issue #255 — candidates carry the OWNING INSTANCE's host so a
+    # multi-host node probes each ICM at the real app-server box
+    # (previously one node-level host was paired with every per-instance
+    # port — wrong target when ICM lives off the MS box).  Fallback 2
+    # (no-instance) legitimately stays node-level; a host is required
+    # only when we end up with candidates to probe.
+    from sapmap_exploit import _inst_host
+    candidates = []  # (host, port, use_https)
     for inst in node.instances:
+        inst_host = _inst_host(inst, node)
+        if not inst_host:
+            continue
         for port, svc in (inst.ports or {}).items():
             svc_low = (svc or "").lower()
             if any(tag in svc_low for tag in ("icm", "http", "wd",
@@ -2916,25 +3204,32 @@ def check_cve_2022_22536(node: SAPNode, timeout: float = 12.0,
                 use_https = (svc_low.find("https") != -1
                               or 44300 <= port <= 44399
                               or 50000 <= port <= 59999 and port % 100 == 1)
-                candidates.append((port, use_https))
+                candidates.append((inst_host, port, use_https))
     if not candidates:
         for inst in node.instances:
             try:
                 nr = int(inst.instance_nr)
             except (ValueError, TypeError):
                 continue
-            candidates.append((8000 + nr, False))         # default ICM HTTP
-            candidates.append((44300 + nr, True))         # default ICM HTTPS
-            candidates.append((50000 + nr * 100, False))  # AS Java HTTP
-            candidates.append((50001 + nr * 100, True))   # AS Java HTTPS
+            inst_host = _inst_host(inst, node)
+            if not inst_host:
+                continue
+            candidates.append((inst_host, 8000 + nr, False))         # ICM HTTP
+            candidates.append((inst_host, 44300 + nr, True))         # ICM HTTPS
+            candidates.append((inst_host, 50000 + nr * 100, False))  # AS Java HTTP
+            candidates.append((inst_host, 50001 + nr * 100, True))   # AS Java HTTPS
+    if not candidates and node_host_fallback:
+        candidates = [(node_host_fallback, 8000, False),
+                      (node_host_fallback, 44300, True),
+                      (node_host_fallback, 50000, False)]
     if not candidates:
-        candidates = [(8000, False), (44300, True), (50000, False)]
+        return False
 
     node.cve_2022_22536_checked = True
     saprouter = node.saprouter or ""
     found_any = False
 
-    for port, use_https in candidates:
+    for host, port, use_https in candidates:
         if not _scan_port(host, port, timeout=2.0):
             continue
         try:
@@ -3764,6 +4059,10 @@ def enrich_system_info(host: str, gw_port: int, timeout: float = 10,
     # 00-01 and SJ1 at inst 02-03 on the same box) we'd otherwise OR SM1's
     # ABAP flag into SJ1's info dict, mis-labelling SJ1 as ABAP+JAVA.
     info.setdefault("http_ports", {})   # {inst_nr: (http_port, https_port)}
+    # #248 — authoritative SAP INSTANCE_NAME per instance_nr ("ASCS01", etc.).
+    # Threaded through to the node-build site so recompute_instance_roles can
+    # prefer the SAP name over port-fingerprint inference.
+    info.setdefault("instance_names", {})
     sc_to = min(timeout, 5 if saprouter else 3)
 
     # Fire all SAPControl probes in parallel — each is an independent SOAP
@@ -3783,7 +4082,7 @@ def enrich_system_info(host: str, gw_port: int, timeout: float = 10,
     for inst_nr in ordered_nrs:
         sc_port = 50000 + inst_nr * 100 + 13
         try:
-            sid, is_java, is_abap, db_type, icm_http, icm_https = \
+            sid, is_java, is_abap, db_type, icm_http, icm_https, _inst_name = \
                 _sc_futures[inst_nr].result()
         except Exception:
             continue
@@ -3819,6 +4118,9 @@ def enrich_system_info(host: str, gw_port: int, timeout: float = 10,
             if icm_https: bits.append(f"HTTPS:{icm_https}")
             print(f"[+] {tag}: ICM ports for instance {inst_nr:02d} "
                   f"from SAPControl ({host}:{sc_port}): {', '.join(bits)}")
+        if _inst_name and sid_matches:
+            # #248 — authoritative SAP INSTANCE_NAME for this instance.
+            info["instance_names"][inst_nr] = _inst_name
         if (info["sid"] and info["db_type"]
                 and info.get("_is_java") and info.get("_is_abap")):
             break
@@ -4093,11 +4395,12 @@ def _query_sapcontrol_sid(host: str, port: int, timeout: float = 3,
                           saprouter: str = "") -> tuple:
     """Quick SAPControl SOAP query to extract SID, system type, and DB type.
 
-    Returns (sid, is_java, is_abap, db_type, http_port, https_port) tuple.
-    http_port / https_port come from the 'ICM' / 'ICMS' properties which are
-    URLs like 'HTTP://host:50200/...' — parsed and returned as ints, 0 when
-    not present.  Java stacks always publish these; ABAP stacks publish them
-    too when ICM is configured.
+    Returns (sid, is_java, is_abap, db_type, http_port, https_port, inst_name)
+    tuple.  http_port / https_port come from the 'ICM' / 'ICMS' properties
+    (URLs like 'HTTP://host:50200/...'), 0 when not present.  Java stacks
+    always publish these; ABAP stacks publish them too when ICM is configured.
+    inst_name is the raw INSTANCE_NAME (e.g. "ASCS01", "DVEBMGS00"),
+    authoritative for the SAP instance role (#248), empty when not surfaced.
     """
     import re as _re
     sid = ""
@@ -4106,6 +4409,7 @@ def _query_sapcontrol_sid(host: str, port: int, timeout: float = 3,
     db_type = ""
     http_port = 0
     https_port = 0
+    inst_name = ""
 
     # Map SAPControl "Database" values to RFCDBSYS-style codes
     _DB_MAP = {
@@ -4189,7 +4493,8 @@ def _query_sapcontrol_sid(host: str, port: int, timeout: float = 3,
         # because some kernels expose an empty "ABAP WP Table" key on
         # Java-only instances, which used to mis-classify clean Java
         # systems as "ABAP+JAVA" (seen on SJ1: J02 + SCS03 cluster).
-        inst_name = prop_dict.get("INSTANCE_NAME", "")
+        # Also captured for the per-instance SAP role (#248).
+        inst_name = (prop_dict.get("INSTANCE_NAME", "") or "").strip()
         # ABAP-side instance prefixes:
         #   D / DVEBMGS = ABAP application server
         #   ASCS         = ABAP Central Services
@@ -4245,7 +4550,7 @@ def _query_sapcontrol_sid(host: str, port: int, timeout: float = 3,
 
     except Exception:
         pass
-    return (sid, is_java, is_abap, db_type, http_port, https_port)
+    return (sid, is_java, is_abap, db_type, http_port, https_port, inst_name)
 
 
 def query_public_info(host: str, http_port: int,
@@ -5459,7 +5764,8 @@ def quick_probe_sid(host: str, saprouter: str = None,
         soap_info = None
         if not use_ssl:
             try:
-                sid_val, is_java, is_abap, db_type, http_port, https_port = (
+                (sid_val, is_java, is_abap, db_type,
+                 http_port, https_port, inst_name) = (
                     _query_sapcontrol_sid(host, port, timeout=per_port))
                 if sid_val:
                     soap_sid = sid_val
@@ -5471,6 +5777,9 @@ def quick_probe_sid(host: str, saprouter: str = None,
                         "db_type": db_type,
                         "http_port": http_port,
                         "https_port": https_port,
+                        # #248 — authoritative SAP instance name (e.g.
+                        # "ASCS01", "DVEBMGS00"); drives per-instance role.
+                        "instance_name": inst_name,
                     }
             except Exception:
                 pass
@@ -5782,6 +6091,125 @@ def enumerate_system_clients(host: str, disp_port: int, timeout: float = 5,
 
 
 # ---------------------------------------------------------------------------
+# Build HostControlNode from scan result (SAP Host Agent, issue #91)
+# ---------------------------------------------------------------------------
+
+def _hostcontrol_colocated_sids(host_nodes) -> list:
+    """SIDs the SAP Host Agent genuinely manages on this host.
+
+    Excludes SAProuter nodes: a SAProuter is a network relay, not a SAP
+    application instance managed by the Host Agent, so it must not appear
+    in the HostControl entity's managed/linked list or earn a topology
+    edge to it (operator-reported on issue #91).
+    """
+    return [n.sid for n in (host_nodes or [])
+            if (getattr(n, "system_type", "") or "").upper() != "SAPROUTER"]
+
+
+def _maybe_build_hostcontrol_node(scan_result: dict,
+                                  co_located_sids=None,
+                                  timeout: float = 2.5,
+                                  saprouter: str = "") -> HostControlNode:
+    """If the host exposes the SAP Host Agent (1128 saphost_http /
+    1129 saphost_https), return a populated HostControlNode; else None.
+
+    Reads the ORIGINAL scan_result (the SAP node builder has already
+    stripped these ports from the app-server nodes), so the Host Agent
+    becomes its own first-class map entity instead of an 'Inst XX' rider
+    on a co-located SAP system (issue #91).
+
+    Gated to avoid false positives on a non-SAP service squatting on
+    1128/1129: the node is plotted only when EITHER
+      * a positive Host-Agent fingerprint answers (query_host_agent_sid
+        returns a SID via GetSystemInstanceList), OR
+      * a real SAP system was discovered on the same host
+        (``co_located_sids`` non-empty) — then an open 1128/1129 is
+        almost certainly the box's own Host Agent.
+    A bare open 1128/1129 with neither signal is NOT plotted (mirrors the
+    METADATA_ONLY_SERVICES anti-clutter guard in _build_nodes_from_fast_scan).
+    """
+    host = scan_result.get("host", "")
+    open_ports = scan_result.get("open_ports", {})
+    # open_ports is a {port: {service, instance_nr}} dict on the fast-scan
+    # path, but a plain list of open port numbers on the SAProuter path.
+    # Support both so this builder works from either entry point.
+    ha_ports = {}
+    if isinstance(open_ports, dict):
+        for p, info in open_ports.items():
+            svc = info.get("service") if isinstance(info, dict) else None
+            if svc in ("saphost_http", "saphost_https"):
+                ha_ports[p] = svc
+    else:
+        try:
+            portset = {int(p) for p in (open_ports or [])}
+        except (TypeError, ValueError):
+            portset = set()
+        if 1128 in portset:
+            ha_ports[1128] = "saphost_http"
+        if 1129 in portset:
+            ha_ports[1129] = "saphost_https"
+    if not host or not ha_ports:
+        return None
+
+    co_located = [s for s in (co_located_sids or []) if s]
+
+    # Positive fingerprint — skip the direct socket probe when tunnelling
+    # through a SAProuter (the host-agent SOAP probe uses a plain socket
+    # that won't traverse the tunnel; rely on co-located corroboration).
+    ha = None
+    if not saprouter:
+        try:
+            ha = query_host_agent_sid(host, timeout=timeout)
+        except Exception as e:
+            logger.debug("host-agent probe failed for %s: %s", host, e)
+            ha = None
+
+    if not ha and not co_located:
+        # No agent answer and no co-located SAP system — likely not a
+        # real Host Agent.  Don't clutter the map.
+        return None
+
+    http_port = next((p for p, s in ha_ports.items()
+                      if s == "saphost_http"), 1128)
+    https_port = next((p for p, s in ha_ports.items()
+                       if s == "saphost_https"), 1129)
+
+    managed = []
+    version = ""
+    sid_primary = ""
+    if ha and ha.get("sid"):
+        sid_primary = ha["sid"]
+        managed = [ha["sid"]]
+        version = str(ha.get("version", "") or "")
+
+    node = HostControlNode(
+        host=host,
+        ip=host,
+        http_port=http_port,
+        https_port=https_port,
+        ports=dict(ha_ports),
+        reachable=True,
+        version=version,
+        sid_primary=sid_primary,
+        managed_sids=managed,
+        linked_sids=co_located,
+        fingerprint_source="hostagent_soap" if ha else "scan",
+    )
+    node.findings.append(Finding(
+        name="SAP Host Agent (SAPHostControl) exposed",
+        severity=Severity.INFO,
+        description=(
+            f"SAP Host Agent reachable on {host} "
+            f"({', '.join(f'{p}/{s}' for p, s in sorted(ha_ports.items()))}). "
+            "Host-level management service (SAPHostControl / sapstartsrv) "
+            "managing every SAP instance on the box. Surfaced as its own "
+            "SAP(Host)Control entity so its ports are not mis-attributed to "
+            "a co-located SAP instance."),
+    ))
+    return node
+
+
+# ---------------------------------------------------------------------------
 # Build SCCNode from scan result (Cloud Connector fingerprint)
 # ---------------------------------------------------------------------------
 
@@ -5911,7 +6339,8 @@ def _reconcile_instance_sid(host, inst_nr, rfc_sid, rfc_sysinfo,
         return rfc_sid, rfc_sysinfo
     try:
         sc_port = 50000 + int(inst_nr) * 100 + 13
-        sc_sid, sc_j, sc_a, sc_db, _sc_http, _sc_https = _query_sapcontrol_sid(
+        (sc_sid, sc_j, sc_a, sc_db, _sc_http, _sc_https,
+         _sc_name) = _query_sapcontrol_sid(
             host, sc_port, timeout=min(timeout, 3), saprouter=saprouter)
     except Exception:
         return rfc_sid, rfc_sysinfo
@@ -5959,22 +6388,37 @@ def _build_nodes_from_fast_scan(scan_result: dict, timeout: float = 10,
     # — that produces false positives for non-SAP services squatting
     # on 8443 (Fortinet, custom admin UIs, etc.) when the SCC
     # fingerprint correctly rejects them.
+    # Strip ports that belong to HOST-level services, not SAP application
+    # instances, so the SAP node builder never attributes them to a SID:
+    #   * scc_admin (8443) — the SCC fingerprint path (_maybe_build_scc_node)
+    #     reads the ORIGINAL scan_result and plots an SCCNode when 8443 is a
+    #     real Cloud Connector.  Synthesising a UNK_* SAPNode from a leftover
+    #     scc_admin port produces false positives for non-SAP services
+    #     squatting on 8443 (Fortinet, custom admin UIs, etc.).
+    #   * saphost_http (1128) / saphost_https (1129) — the SAP Host Agent is
+    #     a per-HOST management service managing every SID on the box, not a
+    #     property of any one instance (issue #91).  _maybe_build_hostcontrol_node
+    #     reads the ORIGINAL scan_result and plots a SAP(Host)Control entity
+    #     for them.  Stripping them here is what stops Phase B folding the
+    #     pseudo-instance 'XX' (1128/1129) onto a co-located SAP SID — the
+    #     "Inst XX / ports 1128,1129" mis-attribution.
+    _NON_SAP_NODE_SERVICES = {"scc_admin", "saphost_http", "saphost_https"}
     open_ports = {p: info for p, info in scan_result["open_ports"].items()
-                  if info["service"] != "scc_admin"}
+                  if info["service"] not in _NON_SAP_NODE_SERVICES}
     if not open_ports:
+        # Nothing but host-level services (SCC / Host Agent) — no SAP
+        # system to plot.  A host running ONLY the Host Agent is a
+        # management endpoint; its SAP(Host)Control entity (if any) is
+        # built separately from the original scan_result, so returning
+        # [] here no longer loses the 1128/1129 information.
         return []
 
-    # Additional guard: if the only ports left after filtering are
-    # SAP-Host-Agent endpoints (1128/1129), the host is not a SAP
-    # system in the operational sense — it's just running the
-    # management agent.  Without a SID / dispatcher / gateway /
-    # SAPControl signal there is nothing to plot on the landscape
-    # map; the resulting UNK_<ip> node only creates visual clutter
-    # next to a co-located SCC (operator-reported: 10.10.1.4 showed
-    # both an SCC node and a UNK_10_10_1_4 node carrying just
-    # 1128/1129 + 8443).  The SCC fingerprint path is unaffected —
-    # it reads the original scan_result, so an SCCNode still gets
-    # plotted when 8443 is a real SCC.
+    # Backstop: should a future path ever re-introduce a host-level
+    # service into open_ports, a host left with only metadata-only
+    # services after filtering is still not a plottable SAP system.
+    # (Normally unreachable now that saphost_* is stripped above —
+    # kept as a defensive guard, mirroring the ticket-propagate
+    # _ICM_ADMIN_PORTS denylist backstop.)
     METADATA_ONLY_SERVICES = {"saphost_http", "saphost_https"}
     remaining_services = {info["service"] for info in open_ports.values()}
     if remaining_services and remaining_services.issubset(
@@ -6016,6 +6460,15 @@ def _build_nodes_from_fast_scan(scan_result: dict, timeout: float = 10,
                     host, inst_nr, sys_info["sid"], sys_info,
                     timeout=timeout, saprouter=saprouter)
                 instance_sid_map[inst_nr] = _sid
+                # #248 — promote this instance's authoritative SAP name
+                # (captured by enrich_system_info's SAPControl fan-out) onto
+                # the per-instance sys_info so the downstream InstanceInfo
+                # construction stamps it.  Without this, the main ABAP path
+                # (gateway-RFC succeeds → SID set → SAPControl fallback at
+                # ~6230 is skipped by `if inst_nr in instance_sid_map:
+                # continue`) would never surface the name.
+                _names_map = sys_info.get("instance_names") or {}
+                sys_info["instance_name"] = _names_map.get(inst_nr, "")
                 instance_sysinfo[inst_nr] = sys_info
                 if not known_host_sid:
                     known_host_sid = _sid
@@ -6044,6 +6497,9 @@ def _build_nodes_from_fast_scan(scan_result: dict, timeout: float = 10,
                         host, inst_nr, sys_info["sid"], sys_info,
                         timeout=timeout, saprouter=saprouter)
                     instance_sid_map[inst_nr] = _sid
+                    # #248 — same instance_name promotion as the gw_port branch.
+                    _names_map = sys_info.get("instance_names") or {}
+                    sys_info["instance_name"] = _names_map.get(inst_nr, "")
                     instance_sysinfo[inst_nr] = sys_info
                     if not known_host_sid:
                         known_host_sid = _sid
@@ -6088,8 +6544,9 @@ def _build_nodes_from_fast_scan(scan_result: dict, timeout: float = 10,
         # so the downstream node-build reads them.
         if inst_nr.isdigit():
             sc_port = 50000 + int(inst_nr) * 100 + 13
-            sc_sid, sc_j, sc_a, sc_db, sc_http, sc_https = \
-                _query_sapcontrol_sid(host, sc_port, timeout=min(timeout, 3))
+            (sc_sid, sc_j, sc_a, sc_db, sc_http, sc_https,
+             sc_inst_name) = _query_sapcontrol_sid(
+                 host, sc_port, timeout=min(timeout, 3))
             if sc_sid:
                 instance_sid_map[inst_nr] = sc_sid
                 sc_os = _query_sapcontrol_os(
@@ -6099,6 +6556,8 @@ def _build_nodes_from_fast_scan(scan_result: dict, timeout: float = 10,
                     "_is_java": sc_j, "_is_abap": sc_a,
                     "db_type": sc_db or "",
                     "os_type": sc_os,
+                    # #248 — authoritative SAP instance name (e.g. ASCS01)
+                    "instance_name": sc_inst_name,
                     "icm_http": sc_http,
                     "icm_https": sc_https,
                 }
@@ -6306,6 +6765,10 @@ def _build_nodes_from_fast_scan(scan_result: dict, timeout: float = 10,
                 instance_nr=inst_nr,
                 ip=host,
                 ports=inst_ports,
+                # #248 — authoritative SAP instance name (e.g. ASCS01).
+                # Empty when SAPControl did not surface it; port inference
+                # then fills the role in SAPNode.recompute_instance_roles().
+                instance_name=(isi.get("instance_name") or ""),
             ))
 
         # Detect HANA from this SID's instance ports
@@ -6680,6 +7143,7 @@ def discover_systems(targets: list, instance_range: tuple = DEFAULT_INSTANCE_RAN
                      port_timeout: float = 3.0,
                      node_callback=None,
                      scc_callback=None,
+                     hostcontrol_callback=None,
                      scc_probe_default_creds: bool = False) -> list:
     """Main entry point: discover SAP systems on the network.
 
@@ -6697,6 +7161,8 @@ def discover_systems(targets: list, instance_range: tuple = DEFAULT_INSTANCE_RAN
         port_timeout: TCP timeout for port probes
         node_callback: callable(SAPNode) invoked as each system is discovered
         scc_callback:  callable(SCCNode) invoked as each Cloud Connector is fingerprinted
+        hostcontrol_callback: callable(HostControlNode) invoked as each SAP Host Agent
+                   (SAP(Host)Control, issue #91) is fingerprinted
 
     Returns:
         list of SAPNode objects
@@ -6707,6 +7173,9 @@ def discover_systems(targets: list, instance_range: tuple = DEFAULT_INSTANCE_RAN
     # report SAP + SCC counts together (the GUI's caller doesn't share
     # back its accumulated state from inside this function).
     scc_nodes_local = []
+    # SAP(Host)Control entities (#91) are likewise routed to the caller
+    # via hostcontrol_callback and kept locally for the summary count.
+    host_control_nodes_local = []
     total_start = time.time()
 
     print(f"[*] ========================================")
@@ -6767,6 +7236,24 @@ def discover_systems(targets: list, instance_range: tuple = DEFAULT_INSTANCE_RAN
                     except Exception as e:
                         logger.debug("scc_callback failed for %s: %s", host, e)
 
+            # SAP(Host)Control (issue #91) — the Host Agent is a host-level
+            # service, so it is plotted as its own entity rather than an
+            # 'Inst XX' rider on a co-located SAP node.  Corroborate a bare
+            # 1128/1129 with the SIDs just discovered on this host.
+            hc_node = _maybe_build_hostcontrol_node(
+                result,
+                co_located_sids=_hostcontrol_colocated_sids(host_nodes),
+                timeout=min(timeout, 2.5),
+            )
+            if hc_node:
+                host_control_nodes_local.append(hc_node)
+                if hostcontrol_callback:
+                    try:
+                        hostcontrol_callback(hc_node)
+                    except Exception as e:
+                        logger.debug("hostcontrol_callback failed for %s: %s",
+                                     host, e)
+
             # Summary line per discovered system on this host
             for node in host_nodes:
                 client_count = len(node.clients)
@@ -6802,7 +7289,8 @@ def discover_systems(targets: list, instance_range: tuple = DEFAULT_INSTANCE_RAN
                     f"unrelated package with the same name")
                 raise ImportError(_fallback_reason)
             _deep_scan_with_sapology(targets, instance_range, timeout, threads,
-                                     cancel_event, progress_callback, nodes)
+                                     cancel_event, progress_callback, nodes,
+                                     hostcontrol_callback=hostcontrol_callback)
         except ImportError as _e:
             _reason = _fallback_reason or str(_e) or "not installed"
             logger.warning(f"SAPology unavailable ({_reason}), "
@@ -6817,7 +7305,10 @@ def discover_systems(targets: list, instance_range: tuple = DEFAULT_INSTANCE_RAN
             return discover_systems(targets, instance_range, timeout, threads,
                                     fast_mode=True, cancel_event=cancel_event,
                                     progress_callback=progress_callback, verbose=verbose,
-                                    node_callback=node_callback)
+                                    node_callback=node_callback,
+                                    scc_callback=scc_callback,
+                                    hostcontrol_callback=hostcontrol_callback,
+                                    scc_probe_default_creds=scc_probe_default_creds)
 
     # Mark systems with critical findings
     for node in nodes:
@@ -6829,9 +7320,11 @@ def discover_systems(targets: list, instance_range: tuple = DEFAULT_INSTANCE_RAN
     elapsed = time.time() - total_start
     print(f"[*] ========================================")
     print(f"[+]  Discovery complete in {elapsed:.1f}s")
-    total_found = len(nodes) + len(scc_nodes_local)
+    total_found = (len(nodes) + len(scc_nodes_local)
+                   + len(host_control_nodes_local))
     print(f"[+]  Systems found: {total_found} "
-          f"(SAP: {len(nodes)}, SCC: {len(scc_nodes_local)})")
+          f"(SAP: {len(nodes)}, SCC: {len(scc_nodes_local)}, "
+          f"HostControl: {len(host_control_nodes_local)})")
     for node in nodes:
         flag = ""
         if node.has_critical_finding:
@@ -6846,6 +7339,12 @@ def discover_systems(targets: list, instance_range: tuple = DEFAULT_INSTANCE_RAN
         host = getattr(scc, "host", "") or getattr(scc, "ip", "")
         version = getattr(scc, "version", "") or "?"
         print(f"[+]    {'SCC':8s} {'CLOUD_CONN':12s} "
+              f"{host:15s} {'':20s} "
+              f"V:{version:4s}")
+    for hc in host_control_nodes_local:
+        host = getattr(hc, "host", "") or getattr(hc, "ip", "")
+        version = getattr(hc, "version", "") or "?"
+        print(f"[+]    {'HOSTCTL':8s} {'HOSTCONTROL':12s} "
               f"{host:15s} {'':20s} "
               f"V:{version:4s}")
     print(f"[*] ========================================")
@@ -6956,13 +7455,51 @@ def _rec_snc_probe_meta(node, info):
         node.snc_info["last_probe_at"] = pa
 
 
+def _deep_hostcontrol_node(target_ip: str, hc_ports: dict,
+                           linked_sid: str = "") -> HostControlNode:
+    """Build a SAP(Host)Control entity from host-agent ports found on the
+    deep-scan (SAPology) path (issue #242)."""
+    hc = HostControlNode(
+        host=target_ip, ip=target_ip,
+        ports=dict(hc_ports), reachable=True,
+        sid_primary=linked_sid or "",
+        managed_sids=[linked_sid] if linked_sid else [],
+        linked_sids=[linked_sid] if linked_sid else [],
+        fingerprint_source="sapology_deep",
+    )
+    hc.findings.append(Finding(
+        name="SAP Host Agent (SAPHostControl) exposed",
+        severity=Severity.INFO,
+        description=(
+            f"SAP Host Agent reachable on {target_ip} "
+            f"({', '.join(str(p) for p in sorted(hc_ports))}) via deep scan. "
+            "Host-level management service (SAPHostControl / sapstartsrv) "
+            "managing every SAP instance on the box. Surfaced as its own "
+            "SAP(Host)Control entity so its ports are not mis-attributed to a "
+            "co-located SAP system."),
+    ))
+    return hc
+
+
 def _sapology_system_to_node(sys_obj, target_ip: str, *,
                              snc_partnername: str = "", creds=None,
                              state=None, saprouter: str = "",
                              snc_auth_enabled: bool = False,
                              sid_hint: str = "",
-                             timeout: float = DEFAULT_TIMEOUT) -> SAPNode:
+                             hostcontrol_sink=None,
+                             timeout: float = DEFAULT_TIMEOUT):
     """Convert a SAPology SAPSystem object to a SAPMAP SAPNode.
+
+    Issue #242 — SAP Host Agent (SAPHostControl, 1128/1129) is host-level, not
+    a SAP instance.  This bridge lifts it into a dedicated SAP(Host)Control
+    entity instead of letting it ride on a SAP node's instance ports:
+      * host-agent ports are read from ``sys_obj.host_control_ports`` (SAPology
+        >= 1.2.0) and, as a fallback, scanned out of the instance port maps
+        (older SAPology that folded 1128/1129 onto the first instance);
+      * those ports are stripped from the SAPNode's instances;
+      * when ``hostcontrol_sink`` is given it is called with a HostControlNode;
+      * a host exposing ONLY the Host Agent returns ``None`` (no SAP node) —
+        the caller plots just the host-control entity.
 
     Issue #220 — the keyword-only ``snc_*`` / ``creds`` / ``state`` /
     ``snc_auth_enabled`` args are the deep-scan SNC context.  They default to
@@ -6977,13 +7514,57 @@ def _sapology_system_to_node(sys_obj, target_ip: str, *,
 
     instances = []
     for inst in sys_obj.instances:
+        # #248 — SAPology stamps the SAP INSTANCE_NAME into inst.info under
+        # the `sc_INSTANCE_NAME` key when SAPControl was reachable.  Thread
+        # it into InstanceInfo.instance_name so the per-instance role resolves
+        # authoritatively (ASCS / SCS / ERS / DVEBMGS) on the deep-scan path
+        # too — without this, dual-stack ABAP+JAVA central services on the
+        # deep path were silently inferred to SCS (adversarial review, #2).
+        _inst_info = dict(inst.info)
+        _sap_name = (_inst_info.get("sc_INSTANCE_NAME")
+                     or _inst_info.get("INSTANCE_NAME")
+                     or "").strip()
         instances.append(InstanceInfo(
             instance_nr=inst.instance_nr,
             ip=inst.ip or target_ip,
+            # Issue #246 — reclaim SAPology's per-instance host (dropped
+            # before this), so a deep-scanned multi-host node routes the
+            # gateway/exploit paths to the instance's real box.
+            hostname=getattr(inst, "host", "") or "",
             ports=dict(inst.ports),
             services=dict(inst.services),
-            info=dict(inst.info),
+            info=_inst_info,
+            instance_name=_sap_name,
         ))
+
+    # Issue #242 — lift the SAP Host Agent (1128/1129) out of the SAP node.
+    # Prefer SAPology's host-level field (>= 1.2.0); fall back to scanning the
+    # instance port maps (older SAPology folded 1128/1129 onto the first
+    # instance).  Either way, strip the ports from the SAPNode's instances.
+    _HC_PORTS = (1128, 1129)
+    hc_ports = {}
+    for _k, _v in (getattr(sys_obj, "host_control_ports", None) or {}).items():
+        try:
+            hc_ports[int(_k)] = _v
+        except (TypeError, ValueError):
+            pass
+    for _inst in instances:
+        for _p in _HC_PORTS:
+            if _p in _inst.ports:
+                hc_ports.setdefault(_p, _inst.ports[_p])
+                del _inst.ports[_p]
+
+    # A host exposing ONLY the Host Agent (no SAP system): plot just the
+    # host-control entity, no SAP node (mirrors the fast-path #91 behaviour).
+    if (hc_ports
+            and (sys_obj.sid or "UNKNOWN") in ("UNKNOWN", "")
+            and not any(_i.ports for _i in instances)):
+        if hostcontrol_sink:
+            try:
+                hostcontrol_sink(_deep_hostcontrol_node(target_ip, hc_ports))
+            except Exception as e:
+                logger.debug("hostcontrol_sink failed for %s: %s", target_ip, e)
+        return None
 
     # Convert SAPology findings to SAPMAP findings
     findings = []
@@ -7140,11 +7721,24 @@ def _sapology_system_to_node(sys_obj, target_ip: str, *,
         # the SAPology bridge.
         pass
 
+    # Issue #242 — co-located Host Agent: emit the SAP(Host)Control entity.
+    # Link it to this SAP system, EXCEPT a SAProuter (a relay, not a
+    # Host-Agent-managed app instance) — still plot the agent, just unlinked,
+    # mirroring the fast-path rule.  The sink merges, so on a multi-SID host
+    # each system contributes its SID to the one host-keyed entity.
+    if hc_ports and hostcontrol_sink:
+        _link = "" if node.system_type == "SAPROUTER" else node.sid
+        try:
+            hostcontrol_sink(_deep_hostcontrol_node(target_ip, hc_ports, _link))
+        except Exception as e:
+            logger.debug("hostcontrol_sink failed for %s: %s", target_ip, e)
+
     return node
 
 
 def _deep_scan_with_sapology(targets, instance_range, timeout, threads,
-                              cancel_event, progress_callback, nodes):
+                              cancel_event, progress_callback, nodes,
+                              hostcontrol_callback=None):
     """Run full SAPology discover_systems + assess_vulnerabilities.
 
     Uses SAPology's own functions which handle all detection properly:
@@ -7290,8 +7884,23 @@ def _deep_scan_with_sapology(targets, instance_range, timeout, threads,
                 if inst.ip:
                     target_ip = inst.ip
                     break
+            # Issue #242 — a host exposing ONLY the Host Agent has no instances
+            # (SAPology >= 1.2.0), so there is no instance IP; fall back to the
+            # system's hostname (SAPology sets it to the reverse-DNS name or the
+            # target IP) so the HostControl entity gets a real, unique host key
+            # instead of "" (which would collide across such hosts).
+            if not target_ip:
+                target_ip = getattr(sys_obj, "hostname", "") or ""
+            if not target_ip:
+                # No usable host identifier — can't key an entity; skip.
+                continue
 
-            node = _sapology_system_to_node(sys_obj, target_ip)
+            node = _sapology_system_to_node(
+                sys_obj, target_ip, hostcontrol_sink=hostcontrol_callback)
+            if node is None:
+                # Host-Agent-only host — the SAP(Host)Control entity was
+                # emitted via hostcontrol_callback; there is no SAP node (#242).
+                continue
             nodes.append(node)
 
             # Determine DB info for display
@@ -7436,6 +8045,18 @@ def deep_scan_single(node: SAPNode, timeout: float = DEFAULT_TIMEOUT,
 
         # Convert the first result and update node in-place
         sys_obj = landscape[0]
+        def _hc_sink(hc):
+            # Issue #242 — a deep rescan lifts the Host Agent (1128/1129) off
+            # this SAP node into its own SAP(Host)Control entity.  Link it to
+            # the STORED node's SID (SAPology's fresh SID may be blank/UNKNOWN
+            # on a rescan), and MERGE via upsert so the rescan never clobbers an
+            # enriched/pwned entity or the operator's map position.
+            if node.sid and not node.sid.startswith("UNK_"):
+                hc.linked_sids = [node.sid]
+                hc.managed_sids = [node.sid]
+                hc.sid_primary = hc.sid_primary or node.sid
+            state.upsert_host_control_node(hc)
+
         fresh = _sapology_system_to_node(
             sys_obj, host,
             snc_partnername=_node_partner,
@@ -7444,8 +8065,14 @@ def deep_scan_single(node: SAPNode, timeout: float = DEFAULT_TIMEOUT,
             saprouter=(getattr(node, "saprouter", "") or ""),
             snc_auth_enabled=_snc_auth_enabled,
             sid_hint=node.sid,
+            hostcontrol_sink=(_hc_sink if state is not None else None),
             timeout=timeout,
         )
+        if fresh is None:
+            # Rescanned host turned out to be Host-Agent-only (no SAP system);
+            # the HostControl entity was emitted via the sink.  Leave the
+            # existing node untouched.
+            return node
 
         # Update node fields from the fresh scan.  When the node already
         # carries authoritative sysinfo from Stage 0 RFCSI (Julian's
@@ -7735,6 +8362,7 @@ def scan_network_via_saprouter(
         cancel_event: threading.Event = None,
         progress_callback=None,
         node_callback=None,
+        hostcontrol_callback=None,
         verbose: bool = True,
 ) -> list:
     """Scan an internal network through a SAProuter and build SAPNode objects.
@@ -7944,6 +8572,24 @@ def scan_network_via_saprouter(
         for node in host_nodes:
             if node_callback:
                 node_callback(node)
+
+        # SAP(Host)Control (issue #91) through the tunnel: the direct
+        # host-agent SOAP probe can't traverse the SAProuter, so the
+        # builder relies on the SIDs just discovered on this host to
+        # corroborate the open 1128/1129 and plot the entity.
+        hc_node = _maybe_build_hostcontrol_node(
+            host_result,
+            co_located_sids=_hostcontrol_colocated_sids(host_nodes),
+            timeout=min(timeout, 2.5),
+            saprouter=saprouter_prefix,
+        )
+        if hc_node:
+            if hostcontrol_callback:
+                try:
+                    hostcontrol_callback(hc_node)
+                except Exception as e:
+                    logger.debug("hostcontrol_callback failed for %s: %s",
+                                 hc_node.host, e)
 
         for node in host_nodes:
             inst_list = ", ".join(node.instance_nrs()) or "?"

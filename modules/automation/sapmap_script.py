@@ -35,10 +35,10 @@ Supported actions:
     # ICMAD (CVE-2022-22536)
     check_cve_22536, icmad_acl_bypass, icmad_heapdump_pull,
     # Java vuln checks + data extraction
-    check_cve_31324, java_secstore, extract_java_hashes,
+    check_cve_31324, check_cve_42884, java_secstore, extract_java_hashes,
     read_java_destinations, download_java_table, impact_assess_java,
     # Java exploitation (--confirm)
-    exploit_cve_31324, create_user_java,
+    exploit_cve_31324, exploit_cve_42884, create_user_java,
     # OS execution
     exec_command, sapcontrol_osexecute,
     # Linux + Windows LPE
@@ -58,8 +58,9 @@ Supported actions:
     layout, sleep, verify_pp_impersonation,
     read_usrextid, read_oa2c, analyse_capabilities,
     # Node identity / metadata overrides
-    set_sid, set_instance_nr, remove_instance, set_type, set_db_type,
-    set_os_type, set_telnet_override,
+    set_sid, set_instance_nr, remove_instance, forget_suppression,
+    set_type, set_db_type, set_os_type, set_telnet_override,
+    set_gw_source_ip, set_snc_name,
     # SAProuter
     set_saprouter, check_router_info, router_scan,
     # SNC client identity (looted PSE, issue #137)
@@ -93,6 +94,12 @@ Supported actions:
     tier3_arm_death_star, tier3_disarm_death_star,
     # Kernel-proxied cert-auth exploitation (X.509 Type G destinations)
     cert_dest_probe,
+    # Issue #85 — host-scoped lock guardrail (scoping)
+    lock_host, unlock_host,
+    lock_scc, unlock_scc,
+    lock_hostcontrol, unlock_hostcontrol,
+    lock_btp_subaccount, unlock_btp_subaccount,
+    lock_whitelist_add, lock_whitelist_remove,
     # Macros (expanded at load time into multiple sub-steps)
     java_pipeline
 """
@@ -121,6 +128,30 @@ def _local_ip():
         return ip
     except Exception:
         return ""
+
+
+def _whitelist_scope(step: dict) -> str:
+    """Resolve the ``scope`` field for the lock_whitelist_* verbs.
+
+    Accepts either an explicit ``scope: 'session'|'global'|'all'`` or the
+    ``global: true/false`` shorthand.  Returns ``''`` when the step is
+    quiet about scope — the body field is then omitted and the server
+    picks its default (``session`` on add, ``all`` on remove), which
+    keeps playbooks written before this follow-up functionally identical.
+    """
+    # ``str(...)`` first so a YAML author who writes ``scope: 123`` /
+    # ``scope: true`` gets a clean "unknown scope" response from the
+    # server rather than an AttributeError crash inside _map_step
+    # (adversarial-review fix: non-string truthy values survived the
+    # ``or ""`` fallback).
+    raw = str(step.get("scope") or "").strip().lower()
+    if raw:
+        return raw
+    if step.get("global") is True:
+        return "global"
+    if step.get("global") is False:
+        return "session"
+    return ""
 
 
 def _map_step(step: dict) -> tuple:
@@ -308,8 +339,18 @@ def _map_step(step: dict) -> tuple:
         return ("POST", f"/api/node/{target}/check_cve_2020_6287",
                 {}, True)
 
+    if action == "check_cve_42884":
+        # Non-destructive CVE-2025-42884 probe (EP PCM admin WS unauth JNDI
+        # injection — SAP Note 3660969).  Java-only; WSDL fetch + JNDI timing
+        # oracle, no serialized object sent.
+        return ("POST", f"/api/node/{target}/check_cve_2025_42884",
+                {}, True)
+
     if action == "check_all_cve_31324":
         return ("POST", "/api/actions/check_all_cve_31324", {}, True)
+
+    if action == "check_all_cve_42884":
+        return ("POST", "/api/actions/check_all_cve_42884", {}, True)
 
     if action == "java_secstore":
         return ("POST", f"/api/node/{target}/java_secstore", {}, True)
@@ -349,6 +390,30 @@ def _map_step(step: dict) -> tuple:
                                  "`command`")
             payload["command"] = cmd
         return ("POST", f"/api/node/{target}/exploit_cve_2025_31324",
+                payload, True)
+
+    if action == "exploit_cve_42884":
+        # CVE-2025-42884 (EP PCM JNDI → RMI).  Destructive — needs --confirm.
+        #   mode: "dropshell" (default) writes + verifies a JSP webshell so
+        #         the OS Console / File Browser / Create-User paths get
+        #         CAPTURED output (Windows targets only); "command" fires one
+        #         blind OS command via the JNDI→RMI gadget (no stdout unless a
+        #         webshell is already dropped).
+        #   Optional: command (mode=command), listener_host, listener_port
+        #             (attacker JRMP endpoint the target dials back to).
+        mode = (step.get("mode") or "dropshell").strip().lower()
+        payload = {"mode": mode}
+        if mode == "command":
+            cmd = (step.get("command") or "").strip()
+            if not cmd:
+                raise ValueError("exploit_cve_42884 mode=command requires "
+                                 "`command`")
+            payload["command"] = cmd
+        if step.get("listener_host"):
+            payload["listener_host"] = str(step["listener_host"]).strip()
+        if step.get("listener_port"):
+            payload["listener_port"] = step["listener_port"]
+        return ("POST", f"/api/node/{target}/exploit_cve_2025_42884",
                 payload, True)
 
     if action == "create_user_java":
@@ -448,6 +513,25 @@ def _map_step(step: dict) -> tuple:
         if not inst:
             raise ValueError("remove_instance: instance_nr required")
         return ("POST", f"/api/node/{target}/remove_instance", {
+            "instance_nr": inst,
+        }, False)
+
+    if action == "forget_suppression":
+        # Issue #92 follow-up — clear the suppression record (ban +
+        # cached row) for an instance nr without restoring anything.
+        # After forget, a later scan is free to re-discover this NN
+        # from scratch.  Use this when the original removal was for a
+        # MIS-ATTRIBUTED instance and you want a fresh discovery pass
+        # (as opposed to 'set_instance_nr', which re-asserts the nr
+        # and keeps the cached row).  Local map edit → non-destructive.
+        # Usage:  - action: forget_suppression
+        #           target: S4H
+        #           instance_nr: "01"
+        inst = (step.get("instance_nr")
+                or step.get("instance") or "").strip()
+        if not inst:
+            raise ValueError("forget_suppression: instance_nr required")
+        return ("POST", f"/api/node/{target}/forget_suppression", {
             "instance_nr": inst,
         }, False)
 
@@ -812,6 +896,24 @@ def _map_step(step: dict) -> tuple:
         # OS-exec path.  Values like "Linux", "Windows NT", "AIX".
         return ("POST", f"/api/node/{target}/set_os_type", {
             "os_type": (step.get("os_type") or "").strip(),
+        }, False)
+
+    if action == "set_gw_source_ip":
+        # Pin node.gw_source_ip — the source IP the GW SAPXPG F_SAP_INIT
+        # advertises, so SAProuter/NAT runs don't hang at P3 (#79/#232).
+        # "" clears it (auto-detect).  Every GW-touching exploit on this
+        # node inherits it; no per-verb threading needed.
+        return ("POST", f"/api/node/{target}/set_gw_source_ip", {
+            "gw_source_ip": (step.get("gw_source_ip") or "").strip(),
+        }, False)
+
+    if action == "set_snc_name":
+        # Set node.snc_partnername — the SNC partner name used for
+        # authenticated SNC connections (mirrors the GUI "Add SNC Name"
+        # override; the unauth harvest itself rides check_snc/add_system).
+        # "" clears it.
+        return ("POST", f"/api/node/{target}/set_snc_name", {
+            "snc_partnername": (step.get("snc_partnername") or "").strip(),
         }, False)
 
     if action == "set_telnet_override":
@@ -1256,6 +1358,125 @@ def _map_step(step: dict) -> tuple:
                 step.get("client_secret", "")),
         }, True)
 
+    # -----------------------------------------------------------------
+    # Issue #85 — lock guardrail verbs (scoping)
+    # -----------------------------------------------------------------
+    # The lock guardrail quarantines a host from any further automated
+    # contact (scan / probe / RFC / exploit / propagation) while
+    # keeping it visible in the map / diff / report.  These verbs make
+    # locking scriptable so a playbook can carve out out-of-scope
+    # hosts up front, or re-arm a lock after a time-boxed unlock
+    # finishes.
+    #
+    # The matching HTTP endpoints are passive (safe on a locked host)
+    # so an operator can always lock or unlock from a script.
+    if action == "lock_host":
+        # Lock a SAP node host.  All co-located SIDs on the same host
+        # are covered automatically (host-scoped, not per-SID).
+        #   target: SID of the SAP node to lock
+        #   reason: free-text reason (recommended for team
+        #           traceability — ends up in the lock record)
+        return ("POST", f"/api/node/{target}/lock", {
+            "reason": step.get("reason", ""),
+            "by":     step.get("by", ""),
+        }, True)
+
+    if action == "unlock_host":
+        # Unlock a SAP node host.  A non-empty reason is REQUIRED
+        # (the backend rejects a blank reason with HTTP 400) — it
+        # ends up in the audit log alongside who recorded it.
+        #   target: SID of the SAP node to unlock
+        #   reason: free-text (why the quarantine was lifted)
+        return ("POST", f"/api/node/{target}/unlock", {
+            "reason": step.get("reason", ""),
+            "by":     step.get("by", ""),
+        }, True)
+
+    if action == "lock_scc":
+        # Lock a SAP Cloud Connector host.  Any co-located SAP node on
+        # the same box is covered too (same host-scoped policy).
+        #   target: SCC host (IP or hostname — what the map shows)
+        #   reason: free-text reason
+        return ("POST", f"/api/scc/{target}/lock", {
+            "reason": step.get("reason", ""),
+            "by":     step.get("by", ""),
+        }, True)
+
+    if action == "unlock_scc":
+        # Unlock a SAP Cloud Connector host.  Non-empty reason required.
+        return ("POST", f"/api/scc/{target}/unlock", {
+            "reason": step.get("reason", ""),
+            "by":     step.get("by", ""),
+        }, True)
+
+    if action == "lock_hostcontrol":
+        # Lock a SAP(Host)Control / Host Agent host (#91).  Host-scoped:
+        # every co-located SAP system on the same box is covered too.
+        #   target: Host Agent host (IP or hostname — what the map shows)
+        #   reason: free-text reason
+        return ("POST", f"/api/hostcontrol/{target}/lock", {
+            "reason": step.get("reason", ""),
+            "by":     step.get("by", ""),
+        }, True)
+
+    if action == "unlock_hostcontrol":
+        # Unlock a SAP(Host)Control / Host Agent host.  Non-empty reason
+        # required (the backend rejects a blank reason with HTTP 400).
+        return ("POST", f"/api/hostcontrol/{target}/unlock", {
+            "reason": step.get("reason", ""),
+            "by":     step.get("by", ""),
+        }, True)
+
+    if action == "lock_btp_subaccount":
+        # Lock a BTP subaccount (UUID-keyed, since a subaccount has no
+        # host).  The destination-pull endpoints refuse to run against
+        # a locked UUID; discovery (/api/btp/enumerate) stays open so
+        # the map can still list what's out there.
+        #   target: subaccount UUID (what the map shows)
+        #   reason: free-text reason
+        return ("POST", f"/api/btp/subaccount/{target}/lock", {
+            "reason": step.get("reason", ""),
+            "by":     step.get("by", ""),
+        }, True)
+
+    if action == "unlock_btp_subaccount":
+        # Unlock a BTP subaccount.  Non-empty reason required.
+        return ("POST", f"/api/btp/subaccount/{target}/unlock", {
+            "reason": step.get("reason", ""),
+            "by":     step.get("by", ""),
+        }, True)
+
+    if action == "lock_whitelist_add":
+        # Add a rule to the auto-lock whitelist.  Pattern is an IP /
+        # CIDR / hostname / domain suffix; the pre-scan filter refuses
+        # to open a socket against a matching host, and the node-
+        # creation funnel auto-locks it.
+        #   pattern: e.g. "192.168.9.0/24", "ec2.amazonaws.com"
+        #   scope:   "session" (default; this engagement's .sapmap only)
+        #            or "global" (persisted across launches, independent
+        #            of which .sapmap is loaded).  ``global: true`` is
+        #            accepted as a shorthand.
+        _scope = _whitelist_scope(step)
+        _body = {"pattern": (step.get("pattern") or "").strip()}
+        if _scope:
+            _body["scope"] = _scope
+        return ("POST", "/api/lock_whitelist", _body, True)
+
+    if action == "lock_whitelist_remove":
+        # Remove a whitelist rule by its ``pattern`` string.  Hosts
+        # already locked by it stay locked (unlocking requires a
+        # recorded reason — the #85 invariant); this just stops future
+        # auto-(re)locking.
+        #   scope:   "all" (default — remove from this session AND from
+        #            the persistent global dotfile if it is there),
+        #            "session" (this engagement only; global file
+        #            untouched), or "global" (same as "all").
+        _scope = _whitelist_scope(step)
+        _body = {"pattern": (step.get("pattern") or "").strip()}
+        if _scope:
+            _body["scope"] = _scope
+        return ("DELETE", "/api/lock_whitelist", _body, True)
+
     raise ValueError(f"Unknown action: {action}")
 
 
@@ -1298,6 +1519,7 @@ def _read_token(value: str) -> str:
 # exploitation stage.
 DESTRUCTIVE_ACTIONS = {
     "exploit_cve_31324",
+    "exploit_cve_42884",      # drops + verifies a JSP webshell (mode=dropshell)
     "create_user_java",
     "scc_extract_keystore",   # pulls full backup + writes crown-jewels loot
     "harvest_scc",            # writes files to /tmp on target host
@@ -1364,8 +1586,10 @@ _ACTION_LABELS = {
     "check_gw":               "Checking Gateway SAPXPG",
     "check_ms":               "Checking MS Betrusted",
     "check_cve_31324":        "Checking CVE-2025-31324",
+    "check_cve_42884":        "Checking CVE-2025-42884",
     "check_cve_6287":         "Checking CVE-2020-6287",
     "check_all_cve_31324":    "Sweeping CVE-2025-31324",
+    "check_all_cve_42884":    "Sweeping CVE-2025-42884",
     "check_all_gw":           "Sweeping Gateway SAPXPG",
     "check_all_betrusted":    "Sweeping MS Betrusted",
     "betrusted":              "10KBlaze betrusted",
@@ -1394,16 +1618,21 @@ _ACTION_LABELS = {
     "deep_scan":              "Deep scanning",
     "lpe":                    "Local privilege escalation",
     "exploit_cve_31324":      "Exploiting CVE-2025-31324",
+    "exploit_cve_42884":      "Exploiting CVE-2025-42884",
     "set_saprouter":          "Attaching SAProuter prefix",
     "set_snc_identity":       "Selecting SNC client identity",
     "set_sid":                "Renaming node SID",
     "set_instance_nr":        "Setting instance number",
     "remove_instance":        "Removing instance",
+    "forget_suppression":     "Forgetting suppression",
     "check_router_info":      "Probing SAProuter info leak",
     "check_ms_info_disclosure": "Probing MS text/dump info leak",
     "router_scan":            "Scanning internal net via SAProuter",
     "layout":                 "Rearranging map",
     "sleep":                  "Pausing",
+    # Issue #85/#91 — host-scoped lock guardrail (Host Agent)
+    "lock_hostcontrol":       "Locking Host Agent host",
+    "unlock_hostcontrol":     "Unlocking Host Agent host",
     # BTP (cloud) actions
     "btp_set_token":              "Storing BTP token",
     "btp_enumerate":              "Enumerating BTP cloud topology",
@@ -1423,7 +1652,19 @@ _ACTION_LABELS = {
     "set_type":                   "Setting system type",
     "set_db_type":                "Setting DB type",
     "set_os_type":                "Setting OS type",
+    "set_gw_source_ip":           "Pinning GW source IP",
+    "set_snc_name":               "Setting SNC partner name",
     "set_telnet_override":        "Setting telnet override",
+    # Issue #85 — host-scoped lock guardrail verbs (so the activity bar
+    # shows a label, not the raw action id)
+    "lock_host":                  "Locking host",
+    "unlock_host":                "Unlocking host",
+    "lock_scc":                   "Locking Cloud Connector",
+    "unlock_scc":                 "Unlocking Cloud Connector",
+    "lock_btp_subaccount":        "Locking BTP subaccount",
+    "unlock_btp_subaccount":      "Unlocking BTP subaccount",
+    "lock_whitelist_add":         "Adding auto-lock rule",
+    "lock_whitelist_remove":      "Removing auto-lock rule",
     # Scan / discovery
     "standard_scan":              "Standard scan",
     "rfc_system_info":            "Probing RFC system info",
