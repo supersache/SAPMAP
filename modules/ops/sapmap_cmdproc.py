@@ -8,9 +8,12 @@ the operator types is dispatched to a :class:`Command`.
 
 Design goals (see issue spec):
 
-1. Input is a ``.sapmap`` file — loaded verbatim as a ``dict`` (we deliberately
-   do NOT round-trip through :class:`SAPMAPState`, so unknown/forward-compatible
-   keys survive edit-and-save).
+1. Input is a ``.sapmap`` file — loaded verbatim as a mutable ``dict`` so
+   editing preserves unknown/forward-compatible keys.  On **save** the dict is
+   written back through :class:`SAPMAPState` (``canonicalize_state``) — the same
+   serialisation SAPMAP itself uses — so the two tools stay mutually compatible;
+   operator-added extras the dataclass does not model are merged back on top so
+   nothing is lost.
 2. The prompt *varies* with context — the currently selected node is appended as
    ``>SID``, and the outcome of the last command (success/failure) is reflected.
 3. Commands are plugins with a **name**, **aliases**, **args** and **conditions**.
@@ -154,7 +157,7 @@ class CommandContext:
     def __init__(self, state: Dict[str, Any], path: Optional[str] = None,
                  out: Callable[[str], None] = print,
                  inp: Callable[[str], str] = input,
-                 history_path: Optional[str] = ".cmdhistory"):
+                 history_path: Optional[str] = "states/.cmdhistory"):
         self.state: Dict[str, Any] = state
         self.path: Optional[str] = path
         self.out = out
@@ -665,28 +668,75 @@ def cmd_redo(ctx: CommandContext, args: List[str]) -> CommandResult:
 # OS command execution (SXPG_STEP_XPG_START) command
 # ---------------------------------------------------------------------------
 
-def cmd_exec_local(ctx: CommandContext, args: List[str]) -> CommandResult:
-    """Run an OS command on the selected node: 'xpg <cmd> [params]'.
+# OS-exec method tokens accepted by the exec_local '--method' flag.
+_EXEC_METHOD_AUTHRFC = {"authrfc", "rfc", "sxpg"}      # authenticated SXPG
+_EXEC_METHOD_GWVULN = {"gwvuln", "gw", "gw_sapxpg"}    # unauth GW SAPXPG chain
 
-    Thin wrapper over :func:`sapmap_rfc.execute_local_command` — ``cmd`` is the
-    executable, everything after it is forwarded as the ``params`` string.
+
+def _extract_method(args: List[str]) -> Tuple[str, List[str], Optional[str]]:
+    """Pull a '--method <m>' / '--method=<m>' / '-m <m>' flag out of ``args``.
+
+    Returns ``(method, remaining_args, error)``.  ``method`` is the normalised
+    channel ("authrfc" or "gwvuln"); defaults to "authrfc" when the flag is
+    absent.  ``error`` is set for an unknown value or a missing flag argument.
     """
-    # Lazy imports so the RFC/model stack is only pulled in when used.
+    method = "authrfc"
+    rest: List[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        value = None
+        if tok in ("--method", "-m"):
+            if i + 1 >= len(args):
+                return method, rest, "missing value for --method"
+            value = args[i + 1]
+            i += 2
+        elif tok.startswith("--method="):
+            value = tok.split("=", 1)[1]
+            i += 1
+        else:
+            rest.append(tok)
+            i += 1
+            continue
+        v = (value or "").lower()
+        if v in _EXEC_METHOD_AUTHRFC:
+            method = "authrfc"
+        elif v in _EXEC_METHOD_GWVULN:
+            method = "gwvuln"
+        else:
+            return method, rest, f"unknown --method '{value}' (use authrfc|gwvuln)"
+    return method, rest, None
+
+
+def cmd_exec_local(ctx: CommandContext, args: List[str]) -> CommandResult:
+    """Run an OS command on the selected node: 'xpg [--method m] <cmd> [params]'.
+
+    Two OS-exec channels (``--method``), adapted from
+    :func:`sapmap_exploit.execute_os_command`:
+
+      * ``authrfc`` (default) — authenticated SXPG via
+        :func:`sapmap_rfc.execute_local_command`.  Needs the NW RFC SDK and
+        credentials on the node.
+      * ``gwvuln`` — unauthenticated Gateway SAPXPG chain via
+        :func:`sapmap_exploit.execute_gw_command`.  Needs no credentials and no
+        SDK — only that the node carries the RFC gateway vulnerability
+        (``gw_vulnerable``).
+    """
     from sapmap_models import SAPNode
-    from sapmap_rfc import execute_local_command, get_sdk_path
 
-    # Like read_table, this goes through the NW RFC SDK backend — refuse early
-    # with a clear hint when the operator did not pass --sdk.
-    if not get_sdk_path():
-        ctx.echo("no NW RFC SDK path set — restart with '--sdk <PATH>'")
-        return CommandResult(ok=False, message="no sdk path")
+    method, rest, merr = _extract_method(args)
+    if merr:
+        ctx.echo(merr)
+        return CommandResult(ok=False, message=merr)
+    if not rest:
+        ctx.echo("usage: exec_local [--method authrfc|gwvuln] <cmd> [params]")
+        return CommandResult(ok=False, message="no command")
 
-    command = args[0]
+    command = rest[0]
     # Everything after the executable is the (space-containing) params string.
-    params = " ".join(args[1:]) if len(args) > 1 else ""
+    params = " ".join(rest[1:]) if len(rest) > 1 else ""
 
-    # The processor edits the raw .sapmap dict; rebuild a SAPNode so
-    # execute_local_command can resolve credentials, host/instance and SNC.
+    # The processor edits the raw .sapmap dict; rebuild a SAPNode.
     node_dict = ctx.selected_node() or {}
     try:
         node = SAPNode.from_dict(node_dict)
@@ -694,20 +744,42 @@ def cmd_exec_local(ctx: CommandContext, args: List[str]) -> CommandResult:
         ctx.echo(f"cannot build node from state: {exc}")
         return CommandResult(ok=False, message="bad node")
 
-    try:
-        result = execute_local_command(node, command, params)
-    except Exception as exc:  # connection setup errors (SDK missing, etc.)
-        ctx.echo(f"exec failed: {exc}")
-        return CommandResult(ok=False, message=f"exec failed: {exc}")
+    if method == "gwvuln":
+        # Unauth GW SAPXPG — gated on the gateway vulnerability, not creds/SDK.
+        if not getattr(node, "gw_vulnerable", False):
+            ctx.echo(f"{node.sid}: node is not marked gw_vulnerable "
+                     f"(run the gateway check first)")
+            return CommandResult(ok=False, message="not gw_vulnerable")
+        try:
+            from sapmap_exploit import execute_gw_command
+            result = execute_gw_command(node, command, params)
+        except Exception as exc:
+            ctx.echo(f"exec failed: {exc}")
+            return CommandResult(ok=False, message=f"exec failed: {exc}")
+    else:
+        # Authenticated SXPG — needs the NW RFC SDK and credentials.
+        from sapmap_rfc import execute_local_command, get_sdk_path
+        if not get_sdk_path():
+            ctx.echo("no NW RFC SDK path set — restart with '--sdk <PATH>'")
+            return CommandResult(ok=False, message="no sdk path")
+        if node.best_credentials() is None:
+            ctx.echo("selected node has no usable credentials (needed for "
+                     "--method authrfc; try --method gwvuln)")
+            return CommandResult(ok=False, message="no creds")
+        try:
+            result = execute_local_command(node, command, params)
+        except Exception as exc:  # connection setup errors (SDK missing, etc.)
+            ctx.echo(f"exec failed: {exc}")
+            return CommandResult(ok=False, message=f"exec failed: {exc}")
 
-    # execute_local_command returns {success, output: [lines], error}.
+    # Both channels return {success, output: [lines], error}.
     for line in result.get("output") or []:
         ctx.echo(str(line))
     if not result.get("success"):
         err = result.get("error") or "command failed"
         ctx.echo(err)
         return CommandResult(ok=False, message=err)
-    return CommandResult(ok=True, message="exec ok")
+    return CommandResult(ok=True, message=f"exec ok ({method})")
 
 
 # ---------------------------------------------------------------------------
@@ -717,8 +789,9 @@ def cmd_exec_local(ctx: CommandContext, args: List[str]) -> CommandResult:
 def cmd_secstore(ctx: CommandContext, args: List[str]) -> CommandResult:
     """Decrypt the ABAP SecStore of the selected node: 'secstore [key_hex]'.
 
-    Wraps :func:`sapmap_secstore.download_and_decrypt` and writes the recovered
-    entries to a JSON loot file under loot/secstore (same shape as the GUI).
+    Wraps :func:`sapmap_secstore.download_and_decrypt` and stores the recovered
+    entries on the node under ``secstore_entries`` (categorised, exactly like
+    SAPMAP's ``integrate_results``), so a subsequent ``save`` persists them.
     """
     # Lazy imports so the RFC/model/crypto stack is only pulled in when used.
     from sapmap_models import SAPNode
@@ -758,13 +831,19 @@ def cmd_secstore(ctx: CommandContext, args: List[str]) -> CommandResult:
         ctx.echo("no SecStore entries found")
         return CommandResult(ok=False, message="no entries")
 
-    # Persist to loot/secstore exactly like the GUI's SecStore handler.
-    import sapmap_state as _ss
-    outfile = sapmap_secstore.save_loot(
-        node.sid, results, _ss.ensure_loot_dir("secstore"))
+    # Store on the node exactly like SAPMAP's integrate_results: categorise
+    # every entry, then set node.secstore_entries.  ``node_dict`` is the live
+    # dict inside ctx.state, so the write persists; SAPNode models
+    # ``secstore_entries`` so it round-trips through save_state_dict.
+    for entry in results:
+        sapmap_secstore.categorise_entry(entry)
+    node_dict["secstore_entries"] = results
+    ctx.dirty = True
+
     ok = sum(1 for e in results if not e.get("error") and e.get("password"))
     ctx.echo(f"{len(results)} entr{'y' if len(results) == 1 else 'ies'}, "
-             f"{ok} decrypted -> {outfile}")
+             f"{ok} decrypted -> stored on {node.sid} as secstore_entries "
+             f"(use 'save' to persist)")
     return CommandResult(ok=True, message=f"{ok}/{len(results)} decrypted")
 
 
@@ -791,7 +870,9 @@ def cmd_save(ctx: CommandContext, args: List[str]) -> CommandResult:
         return CommandResult(ok=False, message="no path to save to")
     try:
         save_state_dict(ctx.state, path)
-    except OSError as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        # OSError: write failure; the others: a malformed state dict that
+        # SAPMAPState.from_dict could not canonicalise.
         ctx.echo(f"save failed: {exc}")
         return CommandResult(ok=False, message=f"save failed: {exc}")
     ctx.path = path
@@ -878,15 +959,16 @@ def default_registry() -> CommandRegistry:
         help="RFC_READ_TABLE on the selected node"))
     reg.register(Command(
         name="exec_local", aliases=["xpg", "elc"], handler=cmd_exec_local,
-        args=[Arg("cmd", required=True, help="executable (e.g. /bin/sh, cmd.exe)"),
+        args=[Arg("cmd", required=True, help="executable (e.g. /bin/sh, cmd.exe); "
+                                             "prefix with [--method authrfc|gwvuln]"),
               Arg("params", required=False, help="command parameters")],
-        conditions=[require_selected_node(), require_abap(), require_credentials()],
-        help="run an OS command on the selected node (SXPG_STEP_XPG_START)"))
+        conditions=[require_selected_node(), require_abap()],
+        help="run an OS command on the node (--method authrfc=SXPG | gwvuln=GW SAPXPG)"))
     reg.register(Command(
         name="secstore", aliases=["ss"], handler=cmd_secstore,
         args=[Arg("key_hex", required=False, help="optional RSECTAB key override")],
         conditions=[require_selected_node(), require_abap(), require_credentials()],
-        help="decrypt the ABAP SecStore of the selected node (saved to loot/secstore)"))
+        help="decrypt the ABAP SecStore of the selected node (stored on node as secstore_entries)"))
     reg.register(Command(
         name="history", aliases=["hi"], handler=cmd_history,
         args=[Arg("a", required=False, help="'a' to dump all at once (no paging)")],
@@ -915,10 +997,22 @@ def default_registry() -> CommandRegistry:
 
 
 # ---------------------------------------------------------------------------
-# Persistence (raw dict <-> .sapmap JSON)
+# Persistence — SAPMAPState integration (.sapmap JSON)
 # ---------------------------------------------------------------------------
+#
+# The processor edits the ``.sapmap`` content as a raw ``dict`` (so hand-added
+# and forward-compatible keys survive editing), but it writes the file back
+# through :class:`SAPMAPState` — the same serialisation SAPMAP itself uses.
+# This keeps the two tools mutually compatible: a file the processor saves
+# loads cleanly in SAPMAP, and vice versa.
+#
+# SAPMAPState is lossy by design (it only models known fields).  To avoid
+# dropping operator-added extras, ``canonicalize_state`` re-attaches any
+# top-level and per-node keys the dataclass does not model after the canonical
+# round-trip.
 
 def load_state_dict(path: str) -> Dict[str, Any]:
+    """Load a ``.sapmap`` file as a raw, editable dict (permissive)."""
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     if not isinstance(data, dict):
@@ -926,9 +1020,64 @@ def load_state_dict(path: str) -> Dict[str, Any]:
     return data
 
 
+def _nodes_as_dict(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Return ``nodes`` keyed by SID, converting a legacy list container.
+
+    SAPMAPState.from_dict requires a dict-shaped ``nodes`` (it calls
+    ``.items()``); older/hand-edited files may carry a list.  Normalising here
+    also means saving a legacy file upgrades it to the canonical shape.
+    """
+    out: Dict[str, Any] = {}
+    for key, node in iter_nodes(state):
+        out[node_sid(key, node)] = node
+    return out
+
+
+def dict_to_state(state: Dict[str, Any]) -> "Any":
+    """Build a :class:`SAPMAPState` from the editable dict (drops transient keys)."""
+    from sapmap_models import SAPMAPState
+
+    cleaned = {k: v for k, v in state.items() if not str(k).startswith("__")}
+    cleaned["nodes"] = _nodes_as_dict(cleaned)
+    return SAPMAPState.from_dict(cleaned)
+
+
+def canonicalize_state(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Serialise the editable dict the way SAPMAP does, without losing extras.
+
+    Known fields round-trip through :class:`SAPMAPState`; any top-level or
+    per-node keys the dataclass does not model are merged back on top so a
+    save never drops operator-added data.  The timestamp is refreshed, matching
+    SAPMAP's own ``save_state``.
+    """
+    cleaned = {k: v for k, v in state.items() if not str(k).startswith("__")}
+    payload = dict_to_state(cleaned).to_dict()
+
+    # Re-attach top-level keys SAPMAPState does not model (e.g. ``_findings``
+    # or forward-compatible fields a newer SAPMAP wrote).
+    for key, value in cleaned.items():
+        if key != "nodes" and key not in payload:
+            payload[key] = value
+
+    # Re-attach per-node extras (e.g. a hand-added ``description``), matched by
+    # SID against the canonical node dicts.
+    orig_nodes = _nodes_as_dict(cleaned)
+    canon_nodes = payload.get("nodes")
+    if isinstance(canon_nodes, dict):
+        for sid, canon_node in canon_nodes.items():
+            orig_node = orig_nodes.get(sid)
+            if isinstance(orig_node, dict) and isinstance(canon_node, dict):
+                for nkey, nval in orig_node.items():
+                    if nkey not in canon_node:
+                        canon_node[nkey] = nval
+
+    payload["timestamp"] = datetime.now().isoformat()
+    return payload
+
+
 def save_state_dict(state: Dict[str, Any], path: str) -> None:
-    # Never persist the transient registry handle we stash on the dict.
-    payload = {k: v for k, v in state.items() if not str(k).startswith("__")}
+    """Write the editable dict back as a SAPMAP-compatible ``.sapmap`` file."""
+    payload = canonicalize_state(state)
     tmp = f"{path}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2, default=str)

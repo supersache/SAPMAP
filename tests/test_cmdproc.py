@@ -14,6 +14,8 @@ from sapmap_cmdproc import (
     CommandResult,
     _page_lines,
     _value_to_lines,
+    canonicalize_state,
+    dict_to_state,
     find_node_by_sid,
     iter_nodes,
     load_state_dict,
@@ -460,22 +462,17 @@ def test_secstore_refuses_without_sdk():
     assert any("no NW RFC SDK path" in l for l in out)
 
 
-def test_secstore_writes_loot_file(monkeypatch, tmp_path):
-    import json as _json
+def test_secstore_stores_entries_on_node(monkeypatch, tmp_path):
     import sapmap_rfc
     import sapmap_secstore
-    import sapmap_state
     sapmap_rfc.set_sdk_path("/opt/nwrfcsdk/lib")
     results = [
-        {"ident": "RFC/D1", "password": "pw1", "sid": "PRD",
+        {"ident": "000 /SAPJ2EE/D1", "password": "pw1", "sid": "PRD",
          "instance_nr": "00", "error": None},
         {"ident": "RFC/D2", "password": None, "error": "empty DATA field"},
     ]
     monkeypatch.setattr(sapmap_secstore, "download_and_decrypt",
                         lambda node, creds, key_hex: results)
-    # Redirect the loot directory into tmp so the test leaves no artifacts.
-    monkeypatch.setattr(sapmap_state, "ensure_loot_dir",
-                        lambda subdir="": str(tmp_path))
     out = []
     proc = CommandProcessor(_abap_cred_state(), out=out.append)
     proc.dispatch("un PRD")
@@ -483,12 +480,33 @@ def test_secstore_writes_loot_file(monkeypatch, tmp_path):
     r = proc.dispatch("secstore")
     sapmap_rfc.set_sdk_path(None)       # reset global for other tests
     assert r.ok
-    # A summary line names the loot file; no per-entry passwords on the console.
-    assert any("2 entries" in l and "1 decrypted" in l for l in out)
+    # No per-entry passwords printed, and no loot file written.
     assert not any("pw1" in l for l in out)
-    loot = list(tmp_path.glob("secstore_PRD_*.json"))
-    assert len(loot) == 1
-    assert _json.loads(loot[0].read_text()) == results
+    assert list(tmp_path.glob("secstore_*.json")) == []
+    # Stored on the node dict, categorised like SAPMAP's integrate_results.
+    node = proc.ctx.selected_node()
+    assert node["secstore_entries"] == results
+    assert all("category" in e for e in node["secstore_entries"])
+    assert proc.ctx.dirty
+
+
+def test_secstore_entries_survive_save(monkeypatch, tmp_path):
+    # secstore_entries is a modelled SAPNode field, so it round-trips through
+    # the SAPMAPState-based save.
+    import sapmap_rfc
+    import sapmap_secstore
+    sapmap_rfc.set_sdk_path("/opt/nwrfcsdk/lib")
+    monkeypatch.setattr(sapmap_secstore, "download_and_decrypt",
+                        lambda node, creds, key_hex: [
+                            {"ident": "RFC/D1", "password": "pw1", "error": None}])
+    path = tmp_path / "s.sapmap"
+    proc = CommandProcessor(_abap_cred_state(), out=[].append, path=str(path))
+    proc.dispatch("un PRD")
+    proc.dispatch("secstore")
+    proc.dispatch("save")
+    sapmap_rfc.set_sdk_path(None)
+    saved = load_state_dict(str(path))
+    assert saved["nodes"]["PRD"]["secstore_entries"][0]["ident"] == "RFC/D1"
 
 
 # -- cat --------------------------------------------------------------------
@@ -525,3 +543,160 @@ def test_cat_requires_file_arg():
     r = proc.dispatch("cat")
     assert not r.ok
     assert any("usage: cat" in l for l in out)
+
+
+# -- SAPMAPState integration / mutual compatibility -------------------------
+
+def test_save_emits_canonical_sapmapstate_fields(tmp_path):
+    # Saving routes through SAPMAPState, so the canonical top-level fields
+    # SAPMAP writes are present even when the input dict omitted them.
+    path = tmp_path / "s.sapmap"
+    save_state_dict(_state(), str(path))
+    saved = load_state_dict(str(path))
+    for key in ("version", "nodes", "connections", "rfc_check_cache", "timestamp"):
+        assert key in saved
+    assert isinstance(saved["nodes"], dict)
+
+
+def test_save_preserves_unmodelled_extras(tmp_path):
+    # Extras SAPMAPState does not model must survive the round-trip: a
+    # top-level key and a per-node 'description'.
+    st = _state()
+    st["_findings"] = [{"sev": "HIGH"}]
+    st["future_key"] = {"x": 1}
+    path = tmp_path / "s.sapmap"
+    save_state_dict(st, str(path))
+    saved = load_state_dict(str(path))
+    assert saved["_findings"] == [{"sev": "HIGH"}]
+    assert saved["future_key"] == {"x": 1}
+    assert saved["nodes"]["JV1"]["description"] == "Portal node"
+
+
+def test_save_upgrades_legacy_list_nodes(tmp_path):
+    st = {"nodes": [{"sid": "AAA", "system_type": "ABAP"},
+                    {"sid": "BBB", "system_type": "JAVA"}]}
+    path = tmp_path / "s.sapmap"
+    save_state_dict(st, str(path))
+    saved = load_state_dict(str(path))
+    assert isinstance(saved["nodes"], dict)
+    assert set(saved["nodes"]) == {"AAA", "BBB"}
+
+
+def test_cmdproc_output_loads_in_native_sapmap(tmp_path):
+    # A file the processor writes must load through SAPMAP's own loader.
+    import sapmap_state
+    from sapmap_models import SAPMAPState
+    path = tmp_path / "s.sapmap"
+    save_state_dict(_state(), str(path))
+    st = sapmap_state.load_state(str(path))
+    assert isinstance(st, SAPMAPState)
+    assert set(st.nodes) == {"GFE", "JV1"}
+
+
+def test_dict_to_state_bridge():
+    st = dict_to_state(_state())
+    from sapmap_models import SAPMAPState
+    assert isinstance(st, SAPMAPState)
+    assert st.nodes["GFE"].system_type == "ABAP"
+
+
+# -- exec_local (--method authrfc|gwvuln) -----------------------------------
+
+def _gw_vuln_state():
+    return {"nodes": {"VUL": {"sid": "VUL", "system_type": "ABAP",
+                              "credentials": [], "gw_vulnerable": True,
+                              "ip": "10.0.0.9",
+                              "instances": [{"instance_nr": "00"}]}}}
+
+
+def test_extract_method_parsing():
+    from sapmap_cmdproc import _extract_method
+    assert _extract_method(["id"]) == ("authrfc", ["id"], None)
+    assert _extract_method(["--method", "gwvuln", "id"]) == ("gwvuln", ["id"], None)
+    assert _extract_method(["--method=gw", "id"]) == ("gwvuln", ["id"], None)
+    assert _extract_method(["-m", "sxpg", "id"]) == ("authrfc", ["id"], None)
+    m, rest, err = _extract_method(["--method", "nope", "id"])
+    assert err and "unknown" in err
+
+
+def test_exec_local_gwvuln_requires_gw_vulnerable():
+    # No creds, no SDK — must still refuse because the node isn't gw_vulnerable.
+    import sapmap_rfc
+    sapmap_rfc.set_sdk_path(None)
+    state = {"nodes": {"PRD": {"sid": "PRD", "system_type": "ABAP",
+                               "credentials": []}}}
+    out = []
+    proc = CommandProcessor(state, out=out.append)
+    proc.dispatch("un PRD")
+    r = proc.dispatch("xpg --method gwvuln id")
+    assert not r.ok
+    assert any("not marked gw_vulnerable" in l for l in out)
+
+
+def test_exec_local_gwvuln_runs_without_creds_or_sdk(monkeypatch):
+    # gw_vulnerable node, no creds, no SDK — gwvuln must dispatch to the
+    # gateway exploit (not refuse).
+    import sapmap_rfc
+    import sapmap_exploit
+    sapmap_rfc.set_sdk_path(None)
+    monkeypatch.setattr(sapmap_exploit, "execute_gw_command",
+                        lambda node, command, params:
+                        {"success": True, "output": ["uid=0(root)"], "error": ""})
+    out = []
+    proc = CommandProcessor(_gw_vuln_state(), out=out.append)
+    proc.dispatch("un VUL")
+    out.clear()
+    r = proc.dispatch("xpg -m gwvuln id")
+    assert r.ok
+    assert any("uid=0(root)" in l for l in out)
+
+
+def test_exec_local_authrfc_refuses_without_sdk():
+    import sapmap_rfc
+    sapmap_rfc.set_sdk_path(None)
+    out = []
+    proc = CommandProcessor(_gw_vuln_state(), out=out.append)
+    proc.dispatch("un VUL")
+    r = proc.dispatch("xpg --method authrfc id")
+    assert not r.ok
+    assert any("no NW RFC SDK path" in l for l in out)
+
+
+def test_exec_local_authrfc_refuses_without_creds():
+    import sapmap_rfc
+    sapmap_rfc.set_sdk_path("/opt/nwrfcsdk/lib")
+    out = []
+    proc = CommandProcessor(_gw_vuln_state(), out=out.append)  # VUL has no creds
+    proc.dispatch("un VUL")
+    r = proc.dispatch("xpg id")       # default method = authrfc
+    sapmap_rfc.set_sdk_path(None)
+    assert not r.ok
+    assert any("no usable credentials" in l for l in out)
+
+
+def test_exec_local_authrfc_runs_with_sdk_and_creds(monkeypatch):
+    import sapmap_rfc
+    sapmap_rfc.set_sdk_path("/opt/nwrfcsdk/lib")
+    monkeypatch.setattr(sapmap_rfc, "execute_local_command",
+                        lambda node, command, params:
+                        {"success": True, "output": ["ok"], "error": ""})
+    state = {"nodes": {"PRD": {"sid": "PRD", "system_type": "ABAP",
+                               "credentials": [{"username": "x", "password": "y",
+                                                "client": "000", "verified": True}]}}}
+    out = []
+    proc = CommandProcessor(state, out=out.append)
+    proc.dispatch("un PRD")
+    out.clear()
+    r = proc.dispatch("xpg --method authrfc id")
+    sapmap_rfc.set_sdk_path(None)
+    assert r.ok
+    assert any("ok" in l for l in out)
+
+
+def test_exec_local_unknown_method():
+    out = []
+    proc = CommandProcessor(_gw_vuln_state(), out=out.append)
+    proc.dispatch("un VUL")
+    r = proc.dispatch("xpg --method bogus id")
+    assert not r.ok
+    assert any("unknown --method" in l for l in out)
